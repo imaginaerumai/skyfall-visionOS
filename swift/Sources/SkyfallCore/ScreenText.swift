@@ -126,9 +126,11 @@ public func lineSaying(_ phrase: String, in lines: [ScreenLine], area: CGRect? =
 
 /// The line the model picks for `task` out of the text on the screen, as it
 /// picks a control out of the tree; nil when it finds none it is sure of, or
-/// when the same words are on the screen twice.
+/// when the same words are on the screen twice. Report a failed verifier
+/// separately so a caller can rule out a guessed image click.
 func pickedLine(
-    _ task: String, in lines: [ScreenLine], area: CGRect? = nil, model: any Model, threshold: Double
+    _ task: String, in lines: [ScreenLine], area: CGRect? = nil, model: any Model, threshold: Double,
+    onVerificationFailure: () -> Void = {}
 ) throws -> ScreenLine? {
     let taskWords = Set(words(task))
     let inside = lines.filter { line in
@@ -146,8 +148,10 @@ func pickedLine(
     guard let index = decision.index, index < ranked.count, decision.p >= threshold else { return nil }
     let picked = ranked[index]
     // The second look large screens get too: the best of a bad list is no target.
-    // A verification error must not trigger a guessed click on the image.
-    let verified = try model.verify(label: picked.text, role: "AXButton", task: task)
+    guard let verified = try? model.verify(label: picked.text, role: "AXButton", task: task) else {
+        onVerificationFailure()
+        return nil
+    }
     guard verified.pYes >= 0.5 else { return nil }
     return inside.filter { words($0.text) == words(picked.text) }.count == 1 ? picked : nil
 }

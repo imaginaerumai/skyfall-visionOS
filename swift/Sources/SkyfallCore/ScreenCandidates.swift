@@ -122,9 +122,11 @@ let overflowThreshold = 0.8
 
 /// Score the rest of a large screen in batches. A pick must clear the higher
 /// threshold, both safety checks and the verification question; anything
-/// less stays a miss.
+/// less stays a miss. If the verifier fails, a later batch can still
+/// supply a verified pick.
 func overflowPick(
-    _ model: any Model, args: ActArgs, note: inout String?, timings: inout Timings
+    _ model: any Model, args: ActArgs, note: inout String?, timings: inout Timings,
+    onVerificationFailure: () -> Void = {}
 ) throws -> (element: Element, p: Double)? {
     let ids = elementIds()
     for batch in 0..<maxOverflowBatches {
@@ -142,7 +144,10 @@ func overflowPick(
             index: index, element: element, model: model, modelElements: modelElements,
             args: args, note: &note, timings: &timings
         ) != nil { continue }
-        let verified = try model.verify(label: element.label, role: element.role, task: args.task)
+        guard let verified = try? model.verify(label: element.label, role: element.role, task: args.task) else {
+            onVerificationFailure()
+            continue
+        }
         guard verified.pYes >= 0.5 else { continue }
         noteAppend(&note, "large screen: found \(element.label) in batch \(batch + 2)")
         return (element, decision.p)

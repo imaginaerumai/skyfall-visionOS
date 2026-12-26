@@ -7,15 +7,19 @@ private final class ImageModel: Model {
     let loadMs = 0.0
     var visionCacheGeneration: UInt64 = 0
     var answers = 0
+    var grounds = 0
     var pick: Int?
     var fail = false
 
     func ensureReady() throws -> Double { 0 }
     func prepare(_ elements: [ModelElement]) throws -> Double { 0 }
     func decide(_ elements: [ModelElement], task: String, shortlist: Int?) throws -> ModelDecision {
-        ModelDecision(index: pick, p: pick == nil ? 0 : 1)
+        ModelDecision(index: elements.isEmpty ? nil : pick, p: pick == nil ? 0 : 1)
     }
-    func ground(image: URL, target: String) throws -> GroundPoint { GroundPoint(y: 0, x: 0) }
+    func ground(image: URL, target: String) throws -> GroundPoint {
+        grounds += 1
+        return GroundPoint(y: 0, x: 0)
+    }
     func answer(image: URL, question: String) throws -> AnswerResult {
         answers += 1
         if fail { throw SkyfallError("answer failed") }
@@ -64,14 +68,46 @@ private final class ImageModel: Model {
         }
     }
 
-    @Test("A verification error propagates instead of turning into an OCR miss")
-    func failedVerification() {
+    @Test("An OCR verification error returns no line and rules out a guessed click")
+    func failedVerification() throws {
         model.pick = 0
         // ImageModel uses the default verifier, which throws.
         let line = ScreenLine(text: "Delete Sheet", frame: CGRect(x: 0, y: 0, width: 1, height: 1))
-        #expect(throws: SkyfallError.self) {
-            try pickedLine("Remove this sheet", in: [line], model: model, threshold: 0.9)
+        var failed = false
+        let picked = try pickedLine(
+            "Remove this sheet", in: [line], model: model, threshold: 0.9,
+            onVerificationFailure: { failed = true }
+        )
+        #expect(picked == nil)
+        #expect(failed)
+    }
+
+    @Test("A failed verification asks instead of falling back to a vision click", arguments: [false, true])
+    func unverifiedClick(overflow: Bool) throws {
+        let file = try source()
+        defer { file.removeCapture() }
+        let image = VisionSource(path: file.path, display: file.display, origin: (0, 0), captureDir: nil)
+        model.pick = 0
+        var request = args("Click the blue button")
+        request.image = image.path
+        if overflow {
+            request.noSafetyCheck = true
+            request.overflow = [Element(id: "A", role: "AXButton", label: "Next", x: 1, y: 1, width: 10, height: 10, enabled: true)]
         }
+        var timings = Timings()
+        var captured = false
+        let decision = try routeTurn(
+            .click, model, args: request, elements: [], modelElements: [],
+            phrase: "blue", summary: "", note: nil, timings: &timings, frontApp: nil,
+            totalStarted: .now(), capture: { _, _ in
+                captured = true
+                return image
+            }, readText: { _ in [ScreenLine(text: "Next", frame: CGRect(x: 0, y: 0, width: 1, height: 1))] }
+        )
+        #expect(captured == !overflow)
+        #expect(model.grounds == 0)
+        #expect(decision.click == nil)
+        guard case .ask? = decision.actions.first else { Issue.record("expected a question"); return }
     }
 
     @Test("A live OCR point never outlives the read that found it")

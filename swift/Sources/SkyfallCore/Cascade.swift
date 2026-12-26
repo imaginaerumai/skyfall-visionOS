@@ -870,7 +870,8 @@ let PICKED_TEXT = "picked: "
 /// A line that does not say it word for word is the model's to pick.
 func writtenTarget(
     _ phrase: String, source: VisionSource, timings: inout Timings,
-    model: any Model, task: String, threshold: Double
+    model: any Model, task: String, threshold: Double, readText: (URL) -> [ScreenLine],
+    onVerificationFailure: () -> Void
 ) throws -> GroundPoint? {
     let started = DispatchTime.now()
     defer { timings.readTextMs = elapsedMsPublic(started) }
@@ -886,13 +887,16 @@ func writtenTarget(
     }
     var lines: [ScreenLine]?
     if let screen = source.screen, let area { lines = readScreenText(on: screen, area: area) }
-    let read = lines ?? readScreenText(source.path)
+    let read = lines ?? readText(source.path)
     // The whole name first: the phrase of "click My Fonts" is only "fonts".
     var line = Language.clickTarget(task).flatMap { lineSaying($0, in: read, area: area) }
         ?? lineSaying(phrase, in: read, area: area)
     let exact = line != nil
     if line == nil {
-        line = try pickedLine(task, in: read, area: area, model: model, threshold: threshold)
+        line = try pickedLine(
+            task, in: read, area: area, model: model, threshold: threshold,
+            onVerificationFailure: onVerificationFailure
+        )
     }
     guard let line else { return nil }
     return GroundPoint(
@@ -1853,7 +1857,8 @@ func routeTurn(
     _ route: Route, _ model: any Model, args: ActArgs, elements: [Element],
     modelElements: [ModelElement], phrase: String, summary: String, note: String?,
     timings: inout Timings, frontApp: FrontAppInfo?, totalStarted: DispatchTime,
-    capture: (ActArgs, inout Timings) throws -> VisionSource = visionSource
+    capture: (ActArgs, inout Timings) throws -> VisionSource = visionSource,
+    readText: (URL) -> [ScreenLine] = { readScreenText($0) }
 ) throws -> Decision {
     var note = note
     func ask(_ question: String) -> Decision {
@@ -1871,8 +1876,12 @@ func routeTurn(
         prepareModel(model: model, elements: modelElements, timings: &timings)
         let decision = try model.decide(modelElements, task: args.task, shortlist: args.shortlist)
         timings.decideMs = decision.decideMs
+        var verificationFailed = false
         if decision.index == nil || decision.p < args.threshold,
-            let found = try overflowPick(model, args: args, note: &note, timings: &timings) {
+            let found = try overflowPick(
+                model, args: args, note: &note, timings: &timings,
+                onVerificationFailure: { verificationFailed = true }
+            ) {
             let (x, y) = found.element.center
             var result = baseDecision(
                 task: args.task, stage: .model, element: found.element,
@@ -1882,6 +1891,8 @@ func routeTurn(
             result.actions = [.click(element: found.element, x: x, y: y)]
             return finish(result, totalStarted: totalStarted, frontApp: frontApp)
         }
+        // A later verified batch can win. A guessed point cannot replace a failed check.
+        if verificationFailed { return ask("Which element did you mean?") }
         if let index = decision.index, decision.p >= args.threshold, index < elements.count {
             let element = elements[index]
             let askQuestion = try safetyQuestion(
@@ -1920,9 +1931,11 @@ func routeTurn(
             let foundPoint = try source.writtenOrCached(cache, key: groundKey, model: model) {
                 try writtenTarget(
                     phrase, source: source, timings: &timings,
-                    model: model, task: args.task, threshold: args.threshold
+                    model: model, task: args.task, threshold: args.threshold, readText: readText,
+                    onVerificationFailure: { verificationFailed = true }
                 )
             }
+            if verificationFailed { return ask("Which element did you mean?") }
             let point: GroundPoint
             if let foundPoint {
                 point = foundPoint
