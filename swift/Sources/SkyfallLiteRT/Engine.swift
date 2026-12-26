@@ -17,6 +17,18 @@ extension Engine {
         guard status != STATUS_OK else { return }
         throw SkyfallError(litertStatusMessage(lib, funcName: funcName, status: status))
     }
+
+    /// The caller owns a handle only after the C function succeeds. Check
+    /// status before any cleanup can overwrite the thread-local error.
+    fileprivate static func makeHandle(
+        _ lib: LitertLib, _ name: String,
+        _ create: (UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> LitertStatus
+    ) throws -> UnsafeMutableRawPointer {
+        var handle: UnsafeMutableRawPointer?
+        try check(create(&handle), lib, name)
+        guard let handle else { throw SkyfallError("\(name) returned no handle") }
+        return handle
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -31,20 +43,13 @@ final class InputData {
     init(text: String, lib: LitertLib) throws {
         self.lib = lib
         let bytes = Array(text.utf8)
-        var created: UnsafeMutableRawPointer?
-        let status = bytes.withUnsafeBufferPointer { buffer -> LitertStatus in
-            var data: UnsafeMutableRawPointer?
-            let status = lib.inputDataCreate(
-                INPUT_DATA_TYPE_TEXT,
-                UnsafeMutableRawPointer(mutating: buffer.baseAddress),
-                bytes.count,
-                &data
-            )
-            created = data
-            return status
+        self.pointer = try bytes.withUnsafeBufferPointer { buffer in
+            try Engine.makeHandle(lib, "litert_lm_input_data_create") {
+                lib.inputDataCreate(
+                    INPUT_DATA_TYPE_TEXT, UnsafeMutableRawPointer(mutating: buffer.baseAddress), buffer.count, $0
+                )
+            }
         }
-        try Engine.check(status, lib, "litert_lm_input_data_create")
-        self.pointer = created!
     }
 
     deinit { _ = lib.inputDataDelete(pointer) }
@@ -114,6 +119,8 @@ public func withDrafterFallback<T>(
 /// A loaded engine: one `.litertlm` model, NPU text, GPU vision, CPU audio.
 public final class Engine {
     public let lib: LitertLib
+    /// The successful configuration after any fallback, independent of the preference.
+    public let speculativeDecoding: Bool
     private let engine: UnsafeMutableRawPointer
 
     /// `settings_create(model, "npu", "gpu", "cpu")` + dispatch dir + 4096 max
@@ -129,61 +136,40 @@ public final class Engine {
         try FileManager.default.createDirectory(
             atPath: cacheDir, withIntermediateDirectories: true
         )
-        engine = try withDrafterFallback(speculativeDecoding: speculativeDecoding) {
+        let result = try withDrafterFallback(speculativeDecoding: speculativeDecoding) {
             try Engine.create(
                 lib, model: model, dispatchDir: dispatchDir, cacheDir: cacheDir, speculativeDecoding: $0
             )
-        }.created
+        }
+        engine = result.created
+        self.speculativeDecoding = result.speculativeDecoding
     }
 
     /// Settings of its own for each try: what a failed one left behind is gone.
     private static func create(
         _ lib: LitertLib, model: String, dispatchDir: String, cacheDir: String, speculativeDecoding: Bool
     ) throws -> UnsafeMutableRawPointer {
-        var settings: UnsafeMutableRawPointer?
-        defer {
-            if let settings { _ = lib.engineSettingsDelete(settings) }
+        let settings = try makeHandle(lib, "litert_lm_engine_settings_create") {
+            lib.engineSettingsCreate(model, "npu", "gpu", "cpu", $0)
         }
-        try model.withCString { model in
-            try "npu".withCString { npu in
-                try "gpu".withCString { gpu in
-                    try "cpu".withCString { cpu in
-                        var created: UnsafeMutableRawPointer?
-                        try Engine.check(
-                            lib.engineSettingsCreate(model, npu, gpu, cpu, &created), lib,
-                            "litert_lm_engine_settings_create"
-                        )
-                        settings = created
-                    }
-                }
-            }
-        }
-        try Engine.check(
-            lib.engineSettingsSetLitertDispatchLibDir(settings!, dispatchDir), lib,
+        defer { _ = lib.engineSettingsDelete(settings) }
+        try check(
+            lib.engineSettingsSetLitertDispatchLibDir(settings, dispatchDir), lib,
             "litert_lm_engine_settings_set_litert_dispatch_lib_dir"
         )
-        try cacheDir.withCString { cache in
-            try Engine.check(
-                lib.engineSettingsSetCacheDir(settings!, cache), lib,
-                "litert_lm_engine_settings_set_cache_dir"
-            )
-        }
-        try Engine.check(lib.engineSettingsSetMaxNumTokens(settings!, 4096), lib,
-                         "litert_lm_engine_settings_set_max_num_tokens")
-        if speculativeDecoding { try Engine.turnOnSpeculativeDecoding(settings!, lib) }
-        var created: UnsafeMutableRawPointer?
-        try Engine.check(lib.engineCreate(settings!, &created), lib, "litert_lm_engine_create")
-        return created!
+        try check(lib.engineSettingsSetCacheDir(settings, cacheDir), lib, "litert_lm_engine_settings_set_cache_dir")
+        try check(lib.engineSettingsSetMaxNumTokens(settings, 4096), lib, "litert_lm_engine_settings_set_max_num_tokens")
+        if speculativeDecoding { try turnOnSpeculativeDecoding(settings, lib) }
+        return try makeHandle(lib, "litert_lm_engine_create") { lib.engineCreate(settings, $0) }
     }
 
     /// Let the small drafter in the model file guess the next tokens, which the
     /// model then checks together. Its own choice still counts, so this makes
     /// longer texts faster; scoring decodes nothing.
     private static func turnOnSpeculativeDecoding(_ settings: UnsafeMutableRawPointer, _ lib: LitertLib) throws {
-        var config: UnsafeMutableRawPointer?
-        try check(
-            lib.speculativeDecodingConfigCreate(&config), lib, "litert_lm_speculative_decoding_config_create"
-        )
+        let config = try makeHandle(lib, "litert_lm_speculative_decoding_config_create") {
+            lib.speculativeDecodingConfigCreate($0)
+        }
         defer { lib.speculativeDecodingConfigDelete(config) }
         try check(
             lib.speculativeDecodingConfigSetMode(config, SPECULATIVE_DECODING_MODE_ON), lib,
@@ -195,151 +181,113 @@ public final class Engine {
         )
     }
 
-    /// A session with the given config (sampler params are created when
-    /// `topK` or `temperature` is set).
-    public func createSession(_ config: SessionConfig) throws -> Session {
+    /// Both sessions and conversations copy the settings during creation.
+    /// Keep the sampler alive until the session config has been released.
+    private func withSessionConfig<T>(
+        _ config: SessionConfig, _ body: (UnsafeMutableRawPointer) throws -> T
+    ) throws -> T {
         var sampler: UnsafeMutableRawPointer?
+        defer { if let sampler { _ = lib.samplerParamsDelete(sampler) } }
         if config.topK != nil || config.temperature != nil {
-            try Engine.check(
-                lib.samplerParamsCreate(SAMPLER_TYPE_UNSPECIFIED, &sampler), lib,
-                "litert_lm_sampler_params_create"
-            )
+            sampler = try Engine.makeHandle(lib, "litert_lm_sampler_params_create") {
+                lib.samplerParamsCreate(SAMPLER_TYPE_UNSPECIFIED, $0)
+            }
             if let topK = config.topK {
-                try Engine.check(lib.samplerParamsSetTopK(sampler!, topK), lib,
-                                 "litert_lm_sampler_params_set_top_k")
+                try Engine.check(lib.samplerParamsSetTopK(sampler, topK), lib, "litert_lm_sampler_params_set_top_k")
             }
             if let temperature = config.temperature {
                 try Engine.check(
-                    lib.samplerParamsSetTemperature(sampler!, temperature), lib,
+                    lib.samplerParamsSetTemperature(sampler, temperature), lib,
                     "litert_lm_sampler_params_set_temperature"
                 )
             }
         }
 
-        var sessionConfig: UnsafeMutableRawPointer?
-        try Engine.check(
-            lib.sessionConfigCreate(&sessionConfig), lib, "litert_lm_session_config_create"
-        )
-        do {
-            if let apply = config.applyPromptTemplate {
-                try Engine.check(
-                    lib.sessionConfigSetApplyPromptTemplate(sessionConfig!, apply), lib,
-                    "litert_lm_session_config_set_apply_prompt_template"
-                )
-            }
-            if sampler != nil {
-                try Engine.check(
-                    lib.sessionConfigSetSamplerParams(sessionConfig!, sampler!), lib,
-                    "litert_lm_session_config_set_sampler_params"
-                )
-            }
-            if let maxOutputTokens = config.maxOutputTokens {
-                try Engine.check(
-                    lib.sessionConfigSetMaxOutputTokens(sessionConfig!, maxOutputTokens), lib,
-                    "litert_lm_session_config_set_max_output_tokens"
-                )
-            }
-            var session: UnsafeMutableRawPointer?
+        let settings = try Engine.makeHandle(lib, "litert_lm_session_config_create") { lib.sessionConfigCreate($0) }
+        defer { _ = lib.sessionConfigDelete(settings) }
+        if let apply = config.applyPromptTemplate {
             try Engine.check(
-                lib.engineCreateSession(engine, sessionConfig!, &session), lib,
-                "litert_lm_engine_create_session"
+                lib.sessionConfigSetApplyPromptTemplate(settings, apply), lib,
+                "litert_lm_session_config_set_apply_prompt_template"
             )
-            _ = lib.sessionConfigDelete(sessionConfig)
-            if let sampler { _ = lib.samplerParamsDelete(sampler) }
-            return Session(pointer: session!, lib: lib)
-        } catch {
-            _ = lib.sessionConfigDelete(sessionConfig)
-            if let sampler { _ = lib.samplerParamsDelete(sampler) }
-            throw error
+        }
+        if let sampler {
+            try Engine.check(
+                lib.sessionConfigSetSamplerParams(settings, sampler), lib, "litert_lm_session_config_set_sampler_params"
+            )
+        }
+        if let maxOutputTokens = config.maxOutputTokens {
+            try Engine.check(
+                lib.sessionConfigSetMaxOutputTokens(settings, maxOutputTokens), lib,
+                "litert_lm_session_config_set_max_output_tokens"
+            )
+        }
+        return try body(settings)
+    }
+
+    public func createSession(_ config: SessionConfig) throws -> Session {
+        try withSessionConfig(config) { settings in
+            let session = try Engine.makeHandle(lib, "litert_lm_engine_create_session") {
+                lib.engineCreateSession(engine, settings, $0)
+            }
+            return Session(pointer: session, lib: lib)
         }
     }
 
-    /// A conversation with thinking disabled, greedy sampling, and the given
-    /// output budget — the ground conversation.
+    /// A conversation with thinking disabled, greedy sampling, and the given output budget.
     public func createConversation(maxOutputTokens: Int32) throws -> Conversation {
-        var thinking: UnsafeMutableRawPointer?
-        let sampler = try Engine.makeGroundSampler(lib: lib)
-        var sessionConfig: UnsafeMutableRawPointer?
-        var conversationConfig: UnsafeMutableRawPointer?
-        try Engine.check(lib.thinkingConfigCreate(&thinking), lib, "litert_lm_thinking_config_create")
-        do {
-            try Engine.check(
-                lib.thinkingConfigSetEnableThinking(thinking!, false), lib,
-                "litert_lm_thinking_config_set_enable_thinking"
-            )
-            try Engine.check(
-                lib.thinkingConfigSetThinkingTokenBudget(thinking!, 0), lib,
-                "litert_lm_thinking_config_set_thinking_token_budget"
-            )
+        let thinking = try Engine.makeHandle(lib, "litert_lm_thinking_config_create") { lib.thinkingConfigCreate($0) }
+        defer { _ = lib.thinkingConfigDelete(thinking) }
+        try Engine.check(
+            lib.thinkingConfigSetEnableThinking(thinking, false), lib,
+            "litert_lm_thinking_config_set_enable_thinking"
+        )
+        try Engine.check(
+            lib.thinkingConfigSetThinkingTokenBudget(thinking, 0), lib,
+            "litert_lm_thinking_config_set_thinking_token_budget"
+        )
 
+        let config = SessionConfig(maxOutputTokens: maxOutputTokens, topK: 1, temperature: 0.0)
+        return try withSessionConfig(config) { sessionConfig in
+            let settings = try Engine.makeHandle(lib, "litert_lm_conversation_config_create") {
+                lib.conversationConfigCreate($0)
+            }
+            defer { _ = lib.conversationConfigDelete(settings) }
             try Engine.check(
-                lib.sessionConfigCreate(&sessionConfig), lib, "litert_lm_session_config_create"
-            )
-            try Engine.check(
-                lib.sessionConfigSetSamplerParams(sessionConfig!, sampler!), lib,
-                "litert_lm_session_config_set_sampler_params"
-            )
-            try Engine.check(
-                lib.sessionConfigSetMaxOutputTokens(sessionConfig!, maxOutputTokens), lib,
-                "litert_lm_session_config_set_max_output_tokens"
-            )
-
-            try Engine.check(
-                lib.conversationConfigCreate(&conversationConfig), lib,
-                "litert_lm_conversation_config_create"
-            )
-            try Engine.check(
-                lib.conversationConfigSetSessionConfig(conversationConfig!, sessionConfig!), lib,
+                lib.conversationConfigSetSessionConfig(settings, sessionConfig), lib,
                 "litert_lm_conversation_config_set_session_config"
             )
             try Engine.check(
-                lib.conversationConfigSetThinkingConfig(conversationConfig!, thinking!), lib,
+                lib.conversationConfigSetThinkingConfig(settings, thinking), lib,
                 "litert_lm_conversation_config_set_thinking_config"
             )
-
-            var conversation: UnsafeMutableRawPointer?
-            try Engine.check(
-                lib.conversationCreate(engine, conversationConfig!, &conversation), lib,
-                "litert_lm_conversation_create"
-            )
-            _ = lib.conversationConfigDelete(conversationConfig)
-            _ = lib.sessionConfigDelete(sessionConfig)
-            _ = lib.samplerParamsDelete(sampler)
-            _ = lib.thinkingConfigDelete(thinking)
-            return Conversation(pointer: conversation!, lib: lib)
-        } catch {
-            _ = lib.conversationConfigDelete(conversationConfig)
-            _ = lib.sessionConfigDelete(sessionConfig)
-            _ = lib.samplerParamsDelete(sampler)
-            _ = lib.thinkingConfigDelete(thinking)
-            throw error
+            let conversation = try Engine.makeHandle(lib, "litert_lm_conversation_create") {
+                lib.conversationCreate(engine, settings, $0)
+            }
+            return Conversation(pointer: conversation, lib: lib)
         }
     }
 
     deinit {
         _ = lib.engineDelete(engine)
     }
-
-    /// Greedy sampler (top_k 1, temperature 0.0) for the ground conversation.
-    fileprivate static func makeGroundSampler(lib: LitertLib) throws -> UnsafeMutableRawPointer? {
-        var sampler: UnsafeMutableRawPointer?
-        try Engine.check(
-            lib.samplerParamsCreate(SAMPLER_TYPE_UNSPECIFIED, &sampler), lib,
-            "litert_lm_sampler_params_create"
-        )
-        try Engine.check(lib.samplerParamsSetTopK(sampler!, 1), lib,
-                         "litert_lm_sampler_params_set_top_k")
-        try Engine.check(
-            lib.samplerParamsSetTemperature(sampler!, 0.0), lib,
-            "litert_lm_sampler_params_set_temperature"
-        )
-        return sampler
-    }
 }
 
 // ---------------------------------------------------------------------------
 // Session
 // ---------------------------------------------------------------------------
+
+/// Only a rejected scoring request may be retried with different token labels.
+/// A failed response read or malformed vector must stop the decision.
+public struct ScoringRequestError: Error, CustomStringConvertible {
+    public let description: String
+}
+
+public enum InvalidScores: Error {
+    case missingResponse
+    case cardinality(expected: Int, received: UInt)
+    case missingOrNonFinite(index: UInt)
+}
 
 /// A KV-cache-backed session: prefill text, clone, score candidate strings.
 public final class Session {
@@ -358,6 +306,7 @@ public final class Session {
     /// Prefill one UTF-8 text chunk into the session's KV cache.
     public func prefill(_ text: String) throws {
         let data = try InputData(text: text, lib: lib)
+        defer { withExtendedLifetime(data) {} }
         // One handle per call: the count is the number of input items, not
         // the byte length of the text.
         var inputs: [UnsafeMutableRawPointer?] = [data.pointer]
@@ -369,18 +318,33 @@ public final class Session {
 
     /// A copy of this session's KV cache, for clone-and-score flows.
     public func clone() throws -> Session {
-        var session: UnsafeMutableRawPointer?
-        try Engine.check(lib.sessionClone(pointer, &session), lib, "litert_lm_session_clone")
-        return Session(pointer: session!, lib: lib)
+        let session = try Engine.makeHandle(lib, "litert_lm_session_clone") { lib.sessionClone(pointer, $0) }
+        return Session(pointer: session, lib: lib)
     }
 
-    /// Score every candidate string as the next token after the current KV
-    /// state; returns one log-likelihood per candidate that carries a score.
+    /// A candidate's position identifies an action. Never compact a partial
+    /// response, which could associate a later score with a different action.
+    static func checkedScores(
+        expected: Int, count: UInt, read: (UInt) throws -> Float?
+    ) throws -> [Double] {
+        guard expected > 0, count == UInt(expected) else {
+            throw InvalidScores.cardinality(expected: expected, received: count)
+        }
+        return try (0..<count).map { index in
+            guard let score = try read(index), score.isFinite else {
+                throw InvalidScores.missingOrNonFinite(index: index)
+            }
+            return Double(score)
+        }
+    }
+
+    /// Return exactly one finite log-likelihood per target in input order.
     public func score(targets: [String]) throws -> [Double] {
+        guard !targets.isEmpty else { throw SkyfallError("scoring requires at least one target") }
         let (packed, offsets) = packCStrings(targets)
-        var responses: UnsafeMutableRawPointer?
-        try packed.withUnsafeBufferPointer { rawBuffer in
-            try withUnsafeTemporaryAllocation(
+        var output: UnsafeMutableRawPointer?
+        let status = packed.withUnsafeBufferPointer { rawBuffer in
+            withUnsafeTemporaryAllocation(
                 of: UnsafePointer<CChar>?.self, capacity: offsets.count
             ) { pointerBuffer in
                 if let base = rawBuffer.baseAddress {
@@ -388,40 +352,34 @@ public final class Session {
                         pointerBuffer.initializeElement(at: index, to: base.advanced(by: offset))
                     }
                 }
-                try Engine.check(
-                    lib.sessionRunTextScoring(
-                        pointer, UnsafePointer(pointerBuffer.baseAddress), pointerBuffer.count,
-                        false, &responses
-                    ),
-                    lib, "litert_lm_session_run_text_scoring"
+                return lib.sessionRunTextScoring(
+                    pointer, UnsafePointer(pointerBuffer.baseAddress), pointerBuffer.count, false, &output
                 )
             }
         }
+        guard status == STATUS_OK else {
+            throw ScoringRequestError(description: litertStatusMessage(
+                lib, funcName: "litert_lm_session_run_text_scoring", status: status
+            ))
+        }
+        guard let responses = output else { throw InvalidScores.missingResponse }
         defer { _ = lib.responsesDelete(responses) }
-
         var count: UInt = 0
         try Engine.check(
-            lib.responsesGetNumCandidates(responses!, &count), lib,
-            "litert_lm_responses_get_num_candidates"
+            lib.responsesGetNumCandidates(responses, &count), lib, "litert_lm_responses_get_num_candidates"
         )
-        var scores: [Double] = []
-        scores.reserveCapacity(Int(count))
-        for index in 0..<count {
-            var hasScore: Bool = false
+        return try Session.checkedScores(expected: targets.count, count: count) { index in
+            var hasScore = false
             try Engine.check(
-                lib.responsesHasScoreAt(responses!, index, &hasScore), lib,
-                "litert_lm_responses_has_score_at"
+                lib.responsesHasScoreAt(responses, index, &hasScore), lib, "litert_lm_responses_has_score_at"
             )
-            if hasScore {
-                var score: Float = 0
-                try Engine.check(
-                    lib.responsesGetScoreAt(responses!, index, &score), lib,
-                    "litert_lm_responses_get_score_at"
-                )
-                scores.append(Double(score))
-            }
+            guard hasScore else { return nil }
+            var score = Float.nan
+            try Engine.check(
+                lib.responsesGetScoreAt(responses, index, &score), lib, "litert_lm_responses_get_score_at"
+            )
+            return score
         }
-        return scores
     }
 
     /// Deletes the underlying session exactly once, whether called from
@@ -465,20 +423,20 @@ public final class Conversation {
         message: String, context: String, maxOutputTokens: Int32?,
         onChunk: (String) -> Void
     ) throws {
-        var optional: UnsafeMutableRawPointer?
-        try Engine.check(
-            lib.conversationOptionalArgsCreate(&optional), lib,
-            "litert_lm_conversation_optional_args_create"
-        )
+        let optional = try Engine.makeHandle(lib, "litert_lm_conversation_optional_args_create") {
+            lib.conversationOptionalArgsCreate($0)
+        }
+        defer { _ = lib.conversationOptionalArgsDelete(optional) }
         if let maxOutputTokens {
             try Engine.check(
-                lib.conversationOptionalArgsSetMaxOutputTokens(optional!, maxOutputTokens), lib,
+                lib.conversationOptionalArgsSetMaxOutputTokens(optional, maxOutputTokens), lib,
                 "litert_lm_conversation_optional_args_set_max_output_tokens"
             )
         }
 
         let channel = StreamChannel()
         activeChannel = channel
+        defer { activeChannel = nil }
         let ctx = StreamContext(lib: lib, channel: channel)
         let box = Unmanaged.passRetained(ctx)
         contexts.append(box)
@@ -499,11 +457,9 @@ public final class Conversation {
                 )
             }
         }
-        _ = lib.conversationOptionalArgsDelete(optional)
         try Engine.check(status, lib, "litert_lm_conversation_send_message_stream")
 
         try channel.recv(onChunk)
-        activeChannel = nil
     }
 
     deinit {

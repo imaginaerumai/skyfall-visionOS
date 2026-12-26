@@ -146,8 +146,9 @@ func pickedLine(
     guard let index = decision.index, index < ranked.count, decision.p >= threshold else { return nil }
     let picked = ranked[index]
     // The second look large screens get too: the best of a bad list is no target.
-    guard let verified = try? model.verify(label: picked.text, role: "AXButton", task: task), verified.pYes >= 0.5
-    else { return nil }
+    // A verification error must not trigger a guessed click on the image.
+    let verified = try model.verify(label: picked.text, role: "AXButton", task: task)
+    guard verified.pYes >= 0.5 else { return nil }
     return inside.filter { words($0.text) == words(picked.text) }.count == 1 ? picked : nil
 }
 

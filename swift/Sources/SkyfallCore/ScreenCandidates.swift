@@ -142,9 +142,8 @@ func overflowPick(
             index: index, element: element, model: model, modelElements: modelElements,
             args: args, note: &note, timings: &timings
         ) != nil { continue }
-        guard let verified = try? model.verify(
-            label: element.label, role: element.role, task: args.task
-        ), verified.pYes >= 0.5 else { continue }
+        let verified = try model.verify(label: element.label, role: element.role, task: args.task)
+        guard verified.pYes >= 0.5 else { continue }
         noteAppend(&note, "large screen: found \(element.label) in batch \(batch + 2)")
         return (element, decision.p)
     }

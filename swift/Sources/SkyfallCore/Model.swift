@@ -918,14 +918,11 @@ private func routeOn(engine: Engine, base: inout Session?, baseKey: inout String
         let scores: [Double]
         do {
             scores = try session.score(targets: targets)
-        } catch {
-            if !useLetters {
-                useLetters = true
-                base = nil
-                baseKey = nil
-                continue
-            }
-            throw error
+        } catch is ScoringRequestError where !useLetters {
+            useLetters = true
+            base = nil
+            baseKey = nil
+            continue
         }
         let (best, p) = softmaxBest(scores)
         let route = routeFromTarget(targets[best], useLetters: useLetters)
