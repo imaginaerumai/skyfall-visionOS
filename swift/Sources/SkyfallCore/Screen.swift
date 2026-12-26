@@ -48,8 +48,8 @@ public func imagePixelSize(_ path: URL) throws -> (Double, Double) {
 
 private func temporaryDirectory() throws -> URL {
     let directory = FileManager.default.temporaryDirectory
-        .appendingPathComponent("skyfall-screen-\(UUID().uuidString.prefix(8))")
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        .appendingPathComponent("skyfall-screen-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     return directory
 }
 
@@ -98,7 +98,7 @@ func screenImage(_ display: DisplayGeometry, maxWidth: UInt32, area: CGRect? = n
 
 /// The display by way of `screencapture`, for when ScreenCaptureKit fails.
 private func screenImageFromTool(_ display: DisplayGeometry, maxWidth: UInt32, directory: URL) throws -> CGImage {
-    let path = directory.appendingPathComponent("full.jpg")
+    let path = directory.appendingPathComponent("full-\(UUID().uuidString).jpg")
     defer { try? FileManager.default.removeItem(at: path) }
     let process = Process()
     process.executableURL = URL(fileURLWithPath: screencapturePath)
@@ -123,18 +123,31 @@ private func screenImageFromTool(_ display: DisplayGeometry, maxWidth: UInt32, d
 public func captureJPEG(
     maxWidth: UInt32, tempDir: URL? = nil, display: DisplayGeometry? = nil
 ) throws -> (path: URL, dir: URL) {
-    let directory = try tempDir ?? temporaryDirectory()
-    let path = directory.appendingPathComponent("screen.jpg")
     let target = display ?? targetDisplay(
         pid: NSWorkspace.shared.frontmostApplication?.processIdentifier
     )
-    let image = try screenImage(target, maxWidth: maxWidth)
-        ?? screenImageFromTool(target, maxWidth: maxWidth, directory: directory)
-    guard let file = CGImageDestinationCreateWithURL(path as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
-    else { throw SkyfallError("could not write the screen capture") }
-    CGImageDestinationAddImage(file, image, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
-    guard CGImageDestinationFinalize(file) else { throw SkyfallError("could not write the screen capture") }
-    return (path, directory)
+    return try writeCapture(in: tempDir) { path in
+        let image = try screenImage(target, maxWidth: maxWidth)
+            ?? screenImageFromTool(target, maxWidth: maxWidth, directory: path.deletingLastPathComponent())
+        guard let file = CGImageDestinationCreateWithURL(path as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
+        else { throw SkyfallError("could not write the screen capture") }
+        CGImageDestinationAddImage(file, image, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        guard CGImageDestinationFinalize(file) else { throw SkyfallError("could not write the screen capture") }
+    }
+}
+
+/// Transfer ownership only on success. A caller-supplied directory may
+/// already contain files, so only ever clean up our unique file there.
+func writeCapture(in tempDir: URL?, write: (URL) throws -> Void) throws -> (path: URL, dir: URL) {
+    let directory = try tempDir ?? temporaryDirectory()
+    let path = directory.appendingPathComponent(tempDir == nil ? "screen.jpg" : "screen-\(UUID().uuidString).jpg")
+    do {
+        try write(path)
+        return (path, directory)
+    } catch {
+        try? FileManager.default.removeItem(at: tempDir == nil ? directory : path)
+        throw error
+    }
 }
 
 /// The front window of `pid` as a JPEG up to `maxWidth` pixels wide, whatever

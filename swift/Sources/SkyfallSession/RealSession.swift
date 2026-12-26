@@ -3991,15 +3991,21 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
             guard input.click(at: point, atOnce: active.agent != nil, while: goesOn) else { return .interrupted }
             return LivePostResult(ok: true, message: "clicked")
         case .clickPoint(let x, let y, let target):
+            // A confirmation or a wait for the mouse can outlive the window
+            // that supplied the point, even when the app is still in front.
+            let vision = active.withLock { $0.decision?.vision }
+            let changed = LivePostResult(ok: false, message: "the front window changed")
             let point = CGPoint(x: x, y: y)
             clickFeedback?(point)
             if liveAX {
                 guard input.easeMouseTo(point, while: goesOn) else { return .interrupted }
+                guard vision?.targetWindowIsCurrent != false else { return changed }
                 if AXActions.press(at: point, pid: pid_t(pid), label: target) {
                     return LivePostResult(ok: true, message: "pressed")
                 }
             }
             guard await borrowMouse(active, while: goesOn) else { return .interrupted }
+            guard vision?.targetWindowIsCurrent != false else { return changed }
             if let refusal = coveredRefusal(point, pid: pid, element: nil, agent: active.agent) { return refusal }
             guard input.click(at: point, atOnce: active.agent != nil, while: goesOn) else { return .interrupted }
             return LivePostResult(ok: true, message: "clicked")
