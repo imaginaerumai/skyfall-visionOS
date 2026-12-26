@@ -50,6 +50,60 @@ private final class ImageModel: Model {
         )
     }
 
+    @Test("A live click needs an identified window before and after the capture")
+    func captureIdentity() throws {
+        let file = try source()
+        defer { file.removeCapture() }
+        let dir = try #require(file.captureDir)
+        let unknown = try liveVisionSource(route: .click, readDisplay: { (display, nil) }) { _ in
+            Issue.record("captured without a window")
+            return (file.path, dir)
+        }
+        #expect(unknown == nil)
+        var current = file.window
+        let lost = try liveVisionSource(route: .click, readDisplay: { (display, current) }) { _ in
+            current = nil
+            return (file.path, dir)
+        }
+        #expect(lost == nil)
+        #expect(!FileManager.default.fileExists(atPath: file.path.path))
+    }
+
+    @Test("Missing live window identity causes a question before or after grounding", arguments: [false, true])
+    func lostWindow(afterGround: Bool) throws {
+        var file = try source()
+        defer { file.removeCapture() }
+        file.screen = nil // Avoid requesting a real OCR crop in a unit test.
+        if !afterGround { file.window = nil }
+        var timings = Timings()
+        let decision = try routeTurn(
+            .click, model, args: args("Click the blue button"), elements: [], modelElements: [],
+            phrase: "blue", summary: "", note: nil, timings: &timings, frontApp: nil,
+            totalStarted: .now(), capture: { _, _, _ in file }, currentWindow: { nil }, readText: { _ in [] }
+        )
+        #expect(model.grounds == (afterGround ? 1 : 0))
+        #expect(decision.click == nil)
+        guard case .ask? = decision.actions.first else { Issue.record("expected a retry"); return }
+        #expect(!FileManager.default.fileExists(atPath: file.path.path))
+    }
+
+    @Test("A supplied image can yield a preview point without authorizing live input")
+    func previewOnly() throws {
+        let file = try source()
+        defer { file.removeCapture() }
+        let image = VisionSource(path: file.path, display: file.display, origin: (0, 0), captureDir: nil)
+        var request = args("Click the blue button")
+        request.image = image.path
+        var timings = Timings()
+        let decision = try routeTurn(
+            .click, model, args: request, elements: [], modelElements: [],
+            phrase: "blue", summary: "", note: nil, timings: &timings, frontApp: nil,
+            totalStarted: .now(), capture: { _, _, _ in image }, readText: { _ in [] }
+        )
+        #expect(decision.click != nil)
+        #expect(decision.vision?.targetWindowIsCurrent == false)
+    }
+
     @Test("The full command distinguishes names that normalize identically", arguments: [
         ["Click My Fonts", "Click Fonts"], ["Click Fonts", "Click My Fonts"],
     ])
@@ -99,7 +153,7 @@ private final class ImageModel: Model {
         let decision = try routeTurn(
             .click, model, args: request, elements: [], modelElements: [],
             phrase: "blue", summary: "", note: nil, timings: &timings, frontApp: nil,
-            totalStarted: .now(), capture: { _, _ in
+            totalStarted: .now(), capture: { _, _, _ in
                 captured = true
                 return image
             }, readText: { _ in [ScreenLine(text: "Next", frame: CGRect(x: 0, y: 0, width: 1, height: 1))] }
@@ -181,7 +235,7 @@ private final class ImageModel: Model {
             _ = try routeTurn(
                 .answer, model, args: args("Which item?"), elements: [], modelElements: [],
                 phrase: "which item", summary: "", note: nil, timings: &timings, frontApp: nil,
-                totalStarted: .now(), capture: { _, _ in source }
+                totalStarted: .now(), capture: { _, _, _ in source }
             )
         }
         for _ in 0..<2 {
@@ -212,7 +266,7 @@ private final class ImageModel: Model {
             try routeTurn(
                 route, model, args: args("Click the blue button"), elements: [], modelElements: [],
                 phrase: "blue", summary: "", note: nil, timings: &timings, frontApp: nil,
-                totalStarted: .now(), capture: { _, _ in capture }
+                totalStarted: .now(), capture: { _, _, _ in capture }
             )
         }
         #expect(!FileManager.default.fileExists(atPath: capture.path.deletingLastPathComponent().path))

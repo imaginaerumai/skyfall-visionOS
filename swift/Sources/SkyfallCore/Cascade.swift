@@ -94,7 +94,8 @@ public struct VisionInfo: Sendable {
     var window: VisionCache.Window?
 
     public var targetWindowIsCurrent: Bool {
-        window?.isCurrent { visionDisplay().window } ?? true
+        // A supplied image can be previewed, but cannot authorize a desktop click.
+        window?.isCurrent { visionDisplay().window } == true
     }
 
     public var jsonValue: JSONValue {
@@ -832,21 +833,32 @@ private func visionDisplay() -> (screen: DisplayGeometry, window: VisionCache.Wi
     ))
 }
 
-func visionSource(args: ActArgs, timings: inout Timings) throws -> VisionSource {
+func visionSource(args: ActArgs, timings: inout Timings, route: Route) throws -> VisionSource? {
     let captureStarted = DispatchTime.now()
+    defer { timings.captureMs = elapsedMsPublic(captureStarted) }
     if let image = args.image {
         let display = try imagePixelSize(image)
-        timings.captureMs = elapsedMsPublic(captureStarted)
         return VisionSource(path: image, display: display, origin: (0, 0), captureDir: nil)
     }
-    let (screen, window) = visionDisplay()
-    let display = try displayPoints(screen)
-    let (path, dir) = try captureJPEG(maxWidth: VISION_MAX_WIDTH, display: screen)
-    if let window, !window.isCurrent({ visionDisplay().window }) {
-        try? FileManager.default.removeItem(at: dir)
-        throw SkyfallError("the front window changed during capture")
+    return try liveVisionSource(route: route, readDisplay: visionDisplay) { screen in
+        try captureJPEG(maxWidth: VISION_MAX_WIDTH, display: screen)
     }
-    timings.captureMs = elapsedMsPublic(captureStarted)
+}
+
+/// Read-only questions can use a display without a front window. A click
+/// needs the same identified window on both sides of the capture.
+func liveVisionSource(
+    route: Route, readDisplay: () -> (screen: DisplayGeometry, window: VisionCache.Window?),
+    capture: (DisplayGeometry) throws -> (path: URL, dir: URL)
+) throws -> VisionSource? {
+    let (screen, window) = readDisplay()
+    guard route != .click || window != nil else { return nil }
+    let display = try displayPoints(screen)
+    let (path, dir) = try capture(screen)
+    if let window, !window.isCurrent({ readDisplay().window }) {
+        try? FileManager.default.removeItem(at: dir)
+        return nil
+    }
     return VisionSource(
         path: path, display: display, origin: (screen.x, screen.y), captureDir: dir,
         screen: screen, window: window
@@ -876,10 +888,7 @@ func writtenTarget(
     let started = DispatchTime.now()
     defer { timings.readTextMs = elapsedMsPublic(started) }
     var area: CGRect?
-    if source.captureDir != nil {
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
-            let window = frontWindowFrame(pid: pid)
-        else { return nil }
+    if let window = source.window?.frame {
         area = CGRect(
             x: (window.minX - source.origin.0) / source.display.0, y: (window.minY - source.origin.1) / source.display.1,
             width: window.width / source.display.0, height: window.height / source.display.1
@@ -1857,7 +1866,8 @@ func routeTurn(
     _ route: Route, _ model: any Model, args: ActArgs, elements: [Element],
     modelElements: [ModelElement], phrase: String, summary: String, note: String?,
     timings: inout Timings, frontApp: FrontAppInfo?, totalStarted: DispatchTime,
-    capture: (ActArgs, inout Timings) throws -> VisionSource = visionSource,
+    capture: (ActArgs, inout Timings, Route) throws -> VisionSource? = visionSource,
+    currentWindow: () -> VisionCache.Window? = { visionDisplay().window },
     readText: (URL) -> [ScreenLine] = { readScreenText($0) }
 ) throws -> Decision {
     var note = note
@@ -1924,8 +1934,10 @@ func routeTurn(
             } ?? "model stage: answered none with p = \(rustDoubleString(decision.p))"
         }
         if looksAtScreen(args, route: .click), !args.noVision {
-            let source = try capture(args, &timings)
+            let retry = "I couldn't confirm the front window. Try again?"
+            guard let source = try capture(args, &timings, .click) else { return ask(retry) }
             defer { source.removeCapture() }
+            guard args.image != nil || source.window != nil else { return ask(retry) }
             let cache = args.visionCache
             let groundKey = try cache?.key(for: source, args: args, target: phrase, model: model)
             let foundPoint = try source.writtenOrCached(cache, key: groundKey, model: model) {
@@ -1958,9 +1970,7 @@ func routeTurn(
                 timings.groundMs = elapsedMsPublic(groundStarted)
                 cache?.storeGround(groundKey, point, model: model)
             }
-            if let window = source.window, !window.isCurrent({ visionDisplay().window }) {
-                return ask("The window changed. Try again?")
-            }
+            guard args.image != nil || source.window?.isCurrent(currentWindow) == true else { return ask(retry) }
             let local = gridToPoints(y: point.y, x: point.x, width: source.display.0, height: source.display.1)
             let clickX = source.origin.0 + local.x
             let clickY = source.origin.1 + local.y
@@ -2219,7 +2229,9 @@ func routeTurn(
             blind.visionSkipped = true
             return blind
         }
-        let source = try capture(args, &timings)
+        guard let source = try capture(args, &timings, .answer) else {
+            return ask("The window changed. Try again?")
+        }
         defer { source.removeCapture() }
         let cache = args.visionCache
         let answerKey = try cache?.key(for: source, args: args, target: phrase, model: model)

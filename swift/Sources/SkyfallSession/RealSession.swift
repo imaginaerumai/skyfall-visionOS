@@ -3993,21 +3993,30 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
         case .clickPoint(let x, let y, let target):
             // A confirmation or a wait for the mouse can outlive the window
             // that supplied the point, even when the app is still in front.
-            let vision = active.withLock { $0.decision?.vision }
-            let changed = LivePostResult(ok: false, message: "the front window changed")
+            let changed = LivePostResult(ok: false, message: "I couldn't confirm the front window. Try again.")
+            guard let vision = active.withLock({ $0.decision?.vision }) else { return changed }
+            // Task benchmarks post into a simulated app using a supplied image.
+            let simulated = screenProbeOverride != nil && !(input.poster is CGEventPoster)
+                && vision.image == visionImageOverride
+            var lostWindow = false
+            func canClick() -> Bool {
+                if !simulated && !vision.targetWindowIsCurrent { lostWindow = true }
+                return !lostWindow && goesOn()
+            }
+            guard canClick() else { return lostWindow ? changed : .interrupted }
             let point = CGPoint(x: x, y: y)
             clickFeedback?(point)
             if liveAX {
                 guard input.easeMouseTo(point, while: goesOn) else { return .interrupted }
-                guard vision?.targetWindowIsCurrent != false else { return changed }
-                if AXActions.press(at: point, pid: pid_t(pid), label: target) {
+                if AXActions.press(at: point, pid: pid_t(pid), label: target, beforePress: canClick) {
                     return LivePostResult(ok: true, message: "pressed")
                 }
+                if lostWindow { return changed }
             }
             guard await borrowMouse(active, while: goesOn) else { return .interrupted }
-            guard vision?.targetWindowIsCurrent != false else { return changed }
             if let refusal = coveredRefusal(point, pid: pid, element: nil, agent: active.agent) { return refusal }
-            guard input.click(at: point, atOnce: active.agent != nil, while: goesOn) else { return .interrupted }
+            guard input.click(at: point, atOnce: active.agent != nil, beforeMouseDown: canClick, while: goesOn)
+            else { return lostWindow ? changed : .interrupted }
             return LivePostResult(ok: true, message: "clicked")
         case .press(let combo):
             input.press(combo)

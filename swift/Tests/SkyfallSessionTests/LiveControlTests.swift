@@ -61,6 +61,17 @@ final class RecordingPoster: InputPosting, @unchecked Sendable {
     }
 }
 
+@Test("A window lost during cursor motion blocks mouse down", arguments: [false, true])
+func recheckBeforeMouseDown(atOnce: Bool) {
+    let poster = RecordingPoster()
+    let input = LiveInputController(poster: poster)
+    let clicked = input.click(at: CGPoint(x: 10, y: 20), atOnce: atOnce, beforeMouseDown: {
+        poster.events.isEmpty
+    })
+    #expect(!clicked)
+    #expect(poster.events == ["move 10,20"])
+}
+
 final class ScriptedLiveProbe: LiveScreenProbe, @unchecked Sendable {
     private let lock = NSLock()
     private var storedElements: [Element]
