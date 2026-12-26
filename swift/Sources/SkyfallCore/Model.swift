@@ -98,7 +98,11 @@ public protocol Model: AnyObject {
     var name: String { get }
     /// Engine/model load time in ms (valid once ready).
     var loadMs: Double { get }
-    /// Block until the model is ready; returns the load time in ms.
+    /// Changes when a backend replaces its engine in place.
+    var visionCacheGeneration: UInt64 { get }
+    /// The effective engine setting after fallback, nil before load or if unknown.
+    var effectiveSpeculativeDecoding: Bool? { get }
+    /// Engine construction cost paid by this call, zero when already ready.
     func ensureReady() throws -> Double
     /// Prefill the element-list prefix into a cached base session; returns
     /// the prefill time in ms (0.0 when the prefix was already prepared).
@@ -144,7 +148,9 @@ public protocol Model: AnyObject {
 
     /// Number of real engine inference calls made since creation or reset.
     var recordedCallCount: Int { get }
-    /// Reset `recordedCallCount` to zero.
+    /// Images submitted to inference, including image answers.
+    var recordedFrameCount: Int { get }
+    /// Reset both counters before a benchmark scenario.
     func resetRecordedCallCount()
 }
 
@@ -191,7 +197,10 @@ extension Model {
     // A backend without a drafter has nothing to change.
     public func setSpeculativeDecoding(_ on: Bool) throws {}
 
+    public var visionCacheGeneration: UInt64 { 0 }
+    public var effectiveSpeculativeDecoding: Bool? { nil }
     public var recordedCallCount: Int { 0 }
+    public var recordedFrameCount: Int { 0 }
     public func resetRecordedCallCount() {}
 }
 
@@ -478,7 +487,7 @@ public enum ModelRequest {
 }
 
 public enum ModelResponse {
-    case loaded(loadMs: Double)
+    case loaded(loadMs: Double, speculativeDecoding: Bool)
     case unloaded
     case prepared(prefillMs: Double)
     case decided(ModelDecision)
@@ -654,7 +663,7 @@ private func inferenceLoop(paths: InferencePaths, requests: Mailbox<ModelRequest
                     )
                     let loadMs = elapsedMs(started)
                     engine = loaded
-                    try? responses.send(.loaded(loadMs: loadMs))
+                    try? responses.send(.loaded(loadMs: loadMs, speculativeDecoding: loaded.speculativeDecoding))
                 } catch {
                     try? responses.send(.failed("\(error)"))
                 }
@@ -1075,6 +1084,49 @@ private func groundOn(engine: Engine, image: URL, target: String) throws -> Grou
     return GroundPoint(y: y, x: x, raw: raw)
 }
 
+/// Count at the mailbox boundary. A cache hit sends no request.
+struct InferenceCounts {
+    private(set) var calls = 0
+    private(set) var frames = 0
+
+    mutating func record(_ request: ModelRequest) {
+        switch request {
+        case .load, .unload, .prepare, .prepareRouter, .prepareShuffled, .shutdown:
+            return
+        case .ground, .answer:
+            frames += 1
+        case .decide, .decideShuffled, .decideShortcuts, .route, .generate, .verify, .judge:
+            break
+        }
+        calls += 1
+    }
+}
+
+/// A successful load remains observable, but only its caller pays for it.
+struct EngineReadiness {
+    private(set) var generation: UInt64 = 0
+    private(set) var loadMs: Double = 0
+    private(set) var effectiveSpeculativeDecoding: Bool?
+
+    mutating func ensureReady(_ load: () throws -> ModelResponse) throws -> Double {
+        guard effectiveSpeculativeDecoding == nil else { return 0 }
+        switch try load() {
+        case .loaded(let elapsed, let effective):
+            loadMs = elapsed
+            effectiveSpeculativeDecoding = effective
+            return elapsed
+        case .failed(let error): throw SkyfallError(error)
+        default: throw SkyfallError("unexpected FFI response")
+        }
+    }
+
+    mutating func unload() {
+        generation &+= 1
+        loadMs = 0
+        effectiveSpeculativeDecoding = nil
+    }
+}
+
 /// In-process LiteRT-LM engine behind a dedicated inference thread.
 public final class FfiModel: Model {
     private let requests: Mailbox<ModelRequest>
@@ -1085,30 +1137,20 @@ public final class FfiModel: Model {
     /// callers at once could take each other's.
     private let exchange = NSRecursiveLock()
     private let callCountLock = NSLock()
-    private var callCountValue: Int = 0
-    private var loaded = false
-    private var loadMsValue: Double = 0.0
+    private var counts = InferenceCounts()
+    private var readiness = EngineReadiness()
     private var speculativeDecoding: Bool
 
     public var name: String { "ffi" }
-    public var loadMs: Double { loadMsValue }
+    public var loadMs: Double { exchange.withLock { readiness.loadMs } }
+    public var visionCacheGeneration: UInt64 { exchange.withLock { readiness.generation } }
+    public var effectiveSpeculativeDecoding: Bool? { exchange.withLock { readiness.effectiveSpeculativeDecoding } }
 
-    public var recordedCallCount: Int {
-        callCountLock.lock()
-        defer { callCountLock.unlock() }
-        return callCountValue
-    }
+    public var recordedCallCount: Int { callCountLock.withLock { counts.calls } }
+    public var recordedFrameCount: Int { callCountLock.withLock { counts.frames } }
 
     public func resetRecordedCallCount() {
-        callCountLock.lock()
-        defer { callCountLock.unlock() }
-        callCountValue = 0
-    }
-
-    private func recordCall() {
-        callCountLock.lock()
-        defer { callCountLock.unlock() }
-        callCountValue += 1
+        callCountLock.withLock { counts = InferenceCounts() }
     }
 
     public init(
@@ -1148,6 +1190,7 @@ public final class FfiModel: Model {
         defer { exchange.unlock() }
         do {
             try requests.send(request)
+            callCountLock.withLock { counts.record(request) }
         } catch {
             throw SkyfallError("could not reach the FFI inference thread")
         }
@@ -1166,18 +1209,7 @@ public final class FfiModel: Model {
     public func ensureReady() throws -> Double {
         exchange.lock()
         defer { exchange.unlock() }
-        if !loaded {
-            switch try request(.load) {
-            case .loaded(let loadMs):
-                loaded = true
-                loadMsValue = loadMs
-            case .failed(let error):
-                throw SkyfallError(error)
-            default:
-                break
-            }
-        }
-        return loadMsValue
+        return try readiness.ensureReady { try request(.load) }
     }
 
     /// The thread that owns the engine frees it and then loads the next, so
@@ -1190,8 +1222,9 @@ public final class FfiModel: Model {
             throw SkyfallError("unexpected FFI response")
         }
         speculativeDecoding = on
-        guard loaded else { return }
-        loaded = false
+        let wasLoaded = readiness.effectiveSpeculativeDecoding != nil
+        readiness.unload()
+        guard wasLoaded else { return }
         _ = try ensureReady()
     }
 
@@ -1206,7 +1239,6 @@ public final class FfiModel: Model {
 
     public func decide(_ elements: [ModelElement], task: String, shortlist: Int?) throws -> ModelDecision {
         _ = try ensureReady()
-        recordCall()
         switch try request(.decide(elements, task: task, shortlist: shortlist)) {
         case .decided(let decision): return decision
         case .failed(let error): throw SkyfallError(error)
@@ -1216,7 +1248,6 @@ public final class FfiModel: Model {
 
     public func ground(image: URL, target: String) throws -> GroundPoint {
         _ = try ensureReady()
-        recordCall()
         switch try request(.ground(image, target: target)) {
         case .grounded(let point): return point
         case .failed(let error): throw SkyfallError(error)
@@ -1235,7 +1266,6 @@ public final class FfiModel: Model {
 
     public func decideShuffled(_ elements: [ModelElement], task: String, shortlist: Int?) throws -> ModelDecision {
         _ = try ensureReady()
-        recordCall()
         switch try request(.decideShuffled(elements, task: task, shortlist: shortlist)) {
         case .decided(let decision): return decision
         case .failed(let error): throw SkyfallError(error)
@@ -1245,7 +1275,6 @@ public final class FfiModel: Model {
 
     public func decideShortcuts(_ elements: [ModelElement], task: String, shortlist: Int?) throws -> ModelDecision {
         _ = try ensureReady()
-        recordCall()
         switch try request(.decideShortcuts(elements, task: task, shortlist: shortlist)) {
         case .decided(let decision): return decision
         case .failed(let error): throw SkyfallError(error)
@@ -1264,7 +1293,6 @@ public final class FfiModel: Model {
 
     public func route(_ task: String) throws -> RouteDecision {
         _ = try ensureReady()
-        recordCall()
         switch try request(.route(task)) {
         case .routed(let decision): return decision
         case .failed(let error): throw SkyfallError(error)
@@ -1278,7 +1306,6 @@ public final class FfiModel: Model {
 
     public func generate(_ prompt: String, maxTokens: Int, progress: ReplyProgress?) throws -> String {
         _ = try ensureReady()
-        recordCall()
         switch try request(.generate(prompt, maxTokens: maxTokens, progress: progress)) {
         case .generated(let text): return text
         case .failed(let error): throw SkyfallError(error)
@@ -1292,7 +1319,6 @@ public final class FfiModel: Model {
 
     public func answer(image: URL, question: String, progress: ReplyProgress?) throws -> AnswerResult {
         _ = try ensureReady()
-        recordCall()
         switch try request(.answer(image, question: question, progress: progress)) {
         case .answered(let result): return result
         case .failed(let error): throw SkyfallError(error)
@@ -1311,7 +1337,6 @@ public final class FfiModel: Model {
 
     public func judge(instructions: String, question: String, answers: [String]) throws -> [Double] {
         _ = try ensureReady()
-        recordCall()
         switch try request(.judge(instructions: instructions, question: question, answers: answers)) {
         case .judged(let result): return result
         case .failed(let error): throw SkyfallError(error)

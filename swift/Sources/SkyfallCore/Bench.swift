@@ -503,6 +503,7 @@ public struct SpeedRun {
     public var readTextMs: Double?
     public var groundMs: Double?
     public var loadMs: Double?
+    public var readyWaitMs: Double?
     public var totalMs: Double
     public var picked: String
 
@@ -533,6 +534,7 @@ public struct SpeedRun {
             ("read_text_ms", opt(readTextMs)),
             ("ground_ms", opt(groundMs)),
             ("load_ms", opt(loadMs)),
+            ("ready_wait_ms", opt(readyWaitMs)),
             ("total_ms", .number(totalMs)),
             ("picked", .string(picked)),
         ])
@@ -548,7 +550,7 @@ struct ScenarioContext {
 
 func runScenario(
     model: inout (any Model)?, task: String, tree: URL, image: URL, context: ScenarioContext
-) throws -> (decision: Decision, calls: UInt32) {
+) throws -> Decision {
     model?.resetRecordedCallCount()
     var actArgs = ActArgs(
         task: task, treeFile: tree, image: image, threshold: context.threshold,
@@ -557,20 +559,19 @@ func runScenario(
         visionCache: context.visionCache
     )
     actArgs.answerProgress = { _ in }
-    let decision = try cascadeRun(actArgs, model: &model)
-    let calls = UInt32(max(0, model?.recordedCallCount ?? 0))
-    return (decision, calls)
+    return try cascadeRun(actArgs, model: &model)
 }
 
-func speedRun(_ run: Int, _ decision: Decision, calls: UInt32, ok: Bool, pointer: Bool) -> SpeedRun {
+func speedRun(_ run: Int, _ decision: Decision, model: (any Model)?, ok: Bool, pointer: Bool) -> SpeedRun {
     let total = decision.timings.totalMs
     let picked: String
     if let element = decision.element {
         picked = element.label
     } else if let click = decision.click {
         picked = String(format: "point (%.0f, %.0f)", click.x, click.y)
-    } else if case .answer(let text)? = decision.actions.first {
-        picked = text
+    } else if case .answer? = decision.actions.first {
+        // Speed reports may be published. Keep generated text out of them.
+        picked = "[answer]"
     } else if case .openURL(let url, _)? = decision.actions.first {
         picked = url
     } else {
@@ -581,18 +582,19 @@ func speedRun(_ run: Int, _ decision: Decision, calls: UInt32, ok: Bool, pointer
         pointerMs: pointer ? total : nil, answerMs: decision.timings.answerMs,
         firstTextMs: decision.timings.firstTextMs, doneMs: nil,
         acted: false,
-        modelFrames: (decision.stage == .vision && decision.timings.groundMs != nil) ? 1 : 0,
-        modelCalls: calls,
+        modelFrames: UInt32(clamping: model?.recordedFrameCount ?? 0),
+        modelCalls: UInt32(clamping: model?.recordedCallCount ?? 0),
         stage: decision.stage.rawValue, ruleMs: decision.timings.ruleMs,
         prepareMs: decision.timings.prepareMs, routeMs: decision.timings.routeMs,
         decideMs: decision.timings.decideMs, safetyMs: decision.timings.safetyMs,
         captureMs: decision.timings.captureMs, readTextMs: decision.timings.readTextMs,
         groundMs: decision.timings.groundMs, loadMs: decision.timings.loadMs,
-        totalMs: total, picked: picked
+        readyWaitMs: decision.timings.readyWaitMs, totalMs: total, picked: picked
     )
 }
 
 public func benchSpeed(_ args: SpeedArgs) throws {
+    guard args.runs > 0 else { throw SkyfallError("--runs must be positive") }
     AppIndex.prewarm()
     let root = repoRoot()
     let tree = args.tree ?? root.appendingPathComponent("bench/everyday/safari_tree.txt")
@@ -607,60 +609,71 @@ public func benchSpeed(_ args: SpeedArgs) throws {
         throw SkyfallError("model not found: \(modelPath.path) ")
     }
 
-    // One warm engine for the whole run; each scenario's tree change costs a
-    // prefix prefill, nothing more.
-    var model: (any Model)? = try spawnModel(model: modelPath, litertLib: nil, dispatchDir: nil)
+    // Finish the process-start probes before keeping the engine resident.
+    let firstRequest = try firstRequests(tree: tree, image: args.image, threshold: args.threshold)
+    let requestedDrafter = ModelSettings().fasterAnswers
+    var model: (any Model)? = try FfiModel(
+        model: modelPath, libOverride: nil, dispatchOverride: nil, speculativeDecoding: requestedDrafter
+    )
     let context = ScenarioContext(
         threshold: args.threshold, model: modelPath,
         visionCache: args.visionCache ? VisionCache() : nil
     )
 
+    func measureClick(run: Int, context: ScenarioContext) throws -> SpeedRun {
+        let decision = try runScenario(
+            model: &model, task: CLICK_TASK, tree: treeNoSearch, image: args.image, context: context
+        )
+        let (x0, y0, x1, y1) = SEARCH_BUTTON_BOX
+        let hit = decision.stage == .vision && decision.click.map {
+            (x0...x1).contains($0.x) && (y0...y1).contains($0.y)
+        } == true
+        return speedRun(run, decision, model: model, ok: hit, pointer: true)
+    }
+
+    // One first model request, outside all warm distributions. Do not seed
+    // the screenshot cache: its first measured use should still be a miss.
+    var coldContext = context
+    coldContext.visionCache = nil
+    let firstModel = try measureClick(run: 1, context: coldContext)
+    guard firstModel.loadMs != nil, firstModel.modelCalls > 0 else {
+        throw SkyfallError("the first click did not exercise the model")
+    }
+
     var search: [SpeedRun] = []
     for run in 1...args.runs {
-        let (decision, calls) = try runScenario(model: &model, task: SEARCH_TASK, tree: tree, image: args.image, context: context)
+        let decision = try runScenario(model: &model, task: SEARCH_TASK, tree: tree, image: args.image, context: context)
         let ok = (decision.stage == .rule || decision.stage == .model) && searchFieldHit(decision)
-        search.append(speedRun(run, decision, calls: calls, ok: ok, pointer: false))
+        search.append(speedRun(run, decision, model: model, ok: ok, pointer: false))
     }
     var click: [SpeedRun] = []
     for run in 1...args.runs {
-        let (decision, calls) = try runScenario(model: &model, task: CLICK_TASK, tree: treeNoSearch, image: args.image, context: context)
-        // The Search button is not in the tree, so only vision grounding can
-        // hit; the point must land inside the button's pixel box.
-        let ok: Bool
-        if decision.stage == .vision, let click = decision.click {
-            let (x0, y0, x1, y1) = SEARCH_BUTTON_BOX
-            ok = click.x >= x0 && click.x <= x1 && click.y >= y0 && click.y <= y1
-        } else {
-            ok = false
-        }
-        click.append(speedRun(run, decision, calls: calls, ok: ok, pointer: true))
+        click.append(try measureClick(run: run, context: context))
     }
     // scroll: the instant layer answers before any model call.
     var scroll: [SpeedRun] = []
     for run in 1...args.runs {
-        let (decision, calls) = try runScenario(model: &model, task: SCROLL_TASK, tree: tree, image: args.image, context: context)
+        let decision = try runScenario(model: &model, task: SCROLL_TASK, tree: tree, image: args.image, context: context)
         var ok = false
         if case .scroll(.down, _, _)? = decision.actions.first { ok = true }
-        scroll.append(speedRun(run, decision, calls: calls, ok: ok, pointer: false))
+        scroll.append(speedRun(run, decision, model: model, ok: ok, pointer: false))
     }
     // find: the keymap turns it into the frontmost app's find shortcut.
     var find: [SpeedRun] = []
     for run in 1...args.runs {
-        let (decision, calls) = try runScenario(model: &model, task: FIND_TASK, tree: tree, image: args.image, context: context)
+        let decision = try runScenario(model: &model, task: FIND_TASK, tree: tree, image: args.image, context: context)
         var ok = false
         if case .press(let combo)? = decision.actions.first, combo.keys == "cmd+f" { ok = true }
-        find.append(speedRun(run, decision, calls: calls, ok: ok, pointer: false))
+        find.append(speedRun(run, decision, model: model, ok: ok, pointer: false))
     }
     // answer: the router's answer route reads the screen.
     var answer: [SpeedRun] = []
     for run in 1...args.runs {
-        let (decision, calls) = try runScenario(model: &model, task: ANSWER_TASK, tree: tree, image: args.image, context: context)
+        let decision = try runScenario(model: &model, task: ANSWER_TASK, tree: tree, image: args.image, context: context)
         var ok = false
         if case .answer(let text)? = decision.actions.first, !text.isEmpty { ok = true }
-        answer.append(speedRun(run, decision, calls: calls, ok: ok, pointer: false))
+        answer.append(speedRun(run, decision, model: model, ok: ok, pointer: false))
     }
-
-    let firstRequest = try firstRequests(tree: tree, image: args.image, threshold: args.threshold)
 
     let outURL: URL
     if let out = args.out {
@@ -672,6 +685,8 @@ public func benchSpeed(_ args: SpeedArgs) throws {
         ("args", .object([
             ("backend", .string("ffi")),
             ("first_requests", .int(FIRST_REQUESTS)),
+            ("speculative_decoding_requested", .bool(requestedDrafter)),
+            ("speculative_decoding_effective", model?.effectiveSpeculativeDecoding.map { .bool($0) } ?? .null),
             ("image", .string(repoRelative(args.image, root: root))),
             ("label", .string(args.label)),
             ("runs", .int(args.runs)),
@@ -689,6 +704,7 @@ public func benchSpeed(_ args: SpeedArgs) throws {
             ("click", .array(click.map { $0.jsonValue })),
             ("find", .array(find.map { $0.jsonValue })),
             ("first_request", .array(firstRequest)),
+            ("first_model_request", .array([firstModel.jsonValue])),
             ("scroll", .array(scroll.map { $0.jsonValue })),
             ("search", .array(search.map { $0.jsonValue })),
         ])),
@@ -697,7 +713,10 @@ public func benchSpeed(_ args: SpeedArgs) throws {
     try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
     try JSON.prettyString(payload).write(to: outURL, atomically: true, encoding: .utf8)
     print(
-        speedSummary(search: search, click: click, scroll: scroll, find: find, answer: answer, firstRequest: firstRequest, out: outURL),
+        speedSummary(
+            search: search, click: click, scroll: scroll, find: find, answer: answer,
+            firstRequest: firstRequest, firstModel: firstModel, out: outURL
+        ),
         terminator: ""
     )
 }
@@ -763,7 +782,7 @@ func firstRequests(tree: URL, image: URL, threshold: Double) throws -> [JSONValu
 
 func speedSummary(
     search: [SpeedRun], click: [SpeedRun], scroll: [SpeedRun], find: [SpeedRun], answer: [SpeedRun],
-    firstRequest: [JSONValue], out: URL
+    firstRequest: [JSONValue], firstModel: SpeedRun, out: URL
 ) -> String {
     var outText = ""
     for (name, runs) in [("search", search), ("click", click), ("scroll", scroll), ("find", find), ("answer", answer)] {
@@ -783,9 +802,20 @@ func speedSummary(
             padL(name, 7), "\(runs.count)", padL("\(ok)", 2), padR(timing, 16), stageText
         )
     }
+    let firstText = answer.compactMap { $0.firstTextMs }
+    if !firstText.isEmpty {
+        outText += String(
+            format: "answer first text (%d samples) p50/p95 %.0f / %.0f ms\n",
+            firstText.count, pct(firstText, 0.5), pct(firstText, 0.95)
+        )
+    }
+    outText += String(
+        format: "first model request (click, %@): %.0f ms total, %.0f ms waiting for readiness including %.0f ms load\n",
+        firstModel.ok ? "ok" : "miss", firstModel.totalMs, firstModel.readyWaitMs ?? 0, firstModel.loadMs ?? 0
+    )
     let times = firstRequest.compactMap { $0.get("first_request_ms")?.doubleValue }
     outText += String(
-        format: "\nfirst request after launch (%d fresh processes): %.0f / %.0f ms\n",
+        format: "\nfirst search after launch (%d fresh processes): %.0f / %.0f ms\n",
         firstRequest.count, pct(times, 0.5), pct(times, 0.95)
     )
     outText += "wrote \(out.path)\n"

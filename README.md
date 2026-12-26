@@ -503,7 +503,16 @@ Measurement only, preview mode, fixture AX trees under `bench/`:
 - **`skyfall bench speed`** times the cascade with real clocks across the five
   scenarios: `answer` (model route), `click` (vision grounding), `search`,
   `scroll` and `find` (instant layer), plus five fresh processes for the first
-  request after launch.
+  search after launch. A separate `first_model_request` click measures the
+  first use of the engine without priming the screenshot cache. The five
+  scenario distributions then use the loaded engine. `ready_wait_ms` includes
+  `load_ms` (engine construction, zero on reuse). Both are null for rules
+  that bypass the engine. First text and full response use separate clocks
+  from the start of the decision (`first_text_ms` and `action_ms`).
+  `model_calls` counts submitted inference requests, including verification.
+  `model_frames` counts images sent to the model for grounding or answers.
+  The JSON records both requested and effective speculative decoding.
+  Older results below include the first model request in the scenario times.
 - **`skyfall bench tasks`** runs 52 whole requests through the live loop with
   the real model against small simulated apps (`SkyfallTaskBench`), so nothing
   is clicked or typed on your Mac. A task passes when its goal is reached, the

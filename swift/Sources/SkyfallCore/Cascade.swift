@@ -21,7 +21,10 @@ public enum Stage: String, Sendable {
 }
 
 public struct Timings: Sendable {
+    /// Engine construction for this decision (zero on reuse, nil for rules).
     public var loadMs: Double?
+    /// Caller wait including construction, mailbox delay and contention.
+    public var readyWaitMs: Double?
     public var axWalkMs: Double?
     public var ruleMs: Double?
     public var prepareMs: Double?
@@ -36,7 +39,7 @@ public struct Timings: Sendable {
     public var safetyMs: Double?
     /// The verification conversation (does the click perform the request?).
     public var verifyMs: Double?
-    /// The vision answer conversation, to the first token.
+    /// Time to finish the answer conversation (text or image).
     public var answerMs: Double?
     /// From the start of the decision to the first text of an answer.
     public var firstTextMs: Double?
@@ -50,6 +53,7 @@ public struct Timings: Sendable {
         }
         return .object([
             ("load_ms", opt(loadMs)),
+            ("ready_wait_ms", opt(readyWaitMs)),
             ("ax_walk_ms", opt(axWalkMs)),
             ("rule_ms", opt(ruleMs)),
             ("prepare_ms", opt(prepareMs)),
@@ -1701,7 +1705,9 @@ private func decideStages(
         )
     }
     let activeModel = model!
+    let readyStarted = DispatchTime.now()
     timings.loadMs = try activeModel.ensureReady()
+    timings.readyWaitMs = elapsedMsPublic(readyStarted)
     // Base tree prefill is deferred until `.click` or `elementFallback` so
     // non-click routes never pay a wasted prefill.
 
