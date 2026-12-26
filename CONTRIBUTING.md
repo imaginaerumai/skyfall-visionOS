@@ -17,6 +17,30 @@ swift test                 # core, session, voice, onboarding suites
 SKYFALL_REAL_MODEL=1 swift test   # + the three real-model tests
 ```
 
+## Apple silicon checks
+
+Run on an Apple silicon Mac with macOS 27+ and Xcode 27+. An older OS can
+compile the bundles but fail to load the audio frameworks at test time.
+
+```sh
+(cd swift && swift test --no-parallel)
+git worktree add --detach ../skyfall-main origin/main
+scripts/fetch_runtime.sh
+python3 -B scripts/compare_apple_speed.py ../skyfall-main
+```
+
+The comparison requires the pinned Gemma file in this checkout's `models/`.
+It runs both release builds serially with the same model and fixtures.
+`build/apple-speed/summary.md` separates the first model call in each fresh
+process from later requests. The static screenshot cannot measure live OCR.
+Check live behavior by repeating a preview on an unchanged window, changing
+its text, then switching windows before confirming. The last click must stop.
+
+Check that `VoicePipelineTests` ran. Parakeet start/stop and replay tests
+require local voice assets. Apple speech replay requires installed speech
+assets and skips on CI. Also start and stop listening several times in the
+app to exercise the microphone.
+
 ## Conventions
 
 - Swift 6 strict concurrency; the engine lives on one dedicated thread owned

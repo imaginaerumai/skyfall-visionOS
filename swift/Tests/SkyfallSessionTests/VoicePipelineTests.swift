@@ -16,8 +16,25 @@ private let onCI = ProcessInfo.processInfo.environment["CI"] != nil
 
 @Suite struct VoicePipelineTests {
     private var repoRoot: URL { SkyfallCore.repoRoot() }
-    private var fixtureWav: URL {
-        repoRoot.appendingPathComponent("bench/voice/echo-reply.wav")
+    private func replay(_ driver: RealSession) async throws -> String {
+        let fixture = repoRoot.appendingPathComponent("bench/voice/echo-reply.wav")
+        if FileManager.default.fileExists(atPath: fixture.path) {
+            return try await driver.voiceCheck(wav: fixture)
+        }
+        // The echo benchmark's WAV is gitignored. A clean checkout needs
+        // a local speech sample without running the microphone benchmark.
+        let wav = FileManager.default.temporaryDirectory.appendingPathComponent("skyfall-\(UUID()).wav")
+        defer { try? FileManager.default.removeItem(at: wav) }
+        let say = Process()
+        say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        say.arguments = [
+            "-o", wav.path, "--file-format", "WAVE", "--data-format=LEI16@16000",
+            "-v", "Samantha", "Please open the search field and find the weather for tomorrow."
+        ]
+        try say.run()
+        say.waitUntilExit()
+        try #require(say.terminationStatus == 0, "Could not render the voice test sample")
+        return try await driver.voiceCheck(wav: wav)
     }
     private var modelsRoot: URL {
         repoRoot.appendingPathComponent("models")
@@ -84,6 +101,25 @@ private let onCI = ProcessInfo.processInfo.environment["CI"] != nil
     }
 
     @Test(
+        "Repeated voice starts and stops finish each event stream",
+        .enabled(if: hasParakeet, "needs the voice models in models/voice")
+    )
+    @MainActor
+    func repeatedVoiceSessions() async throws {
+        for _ in 0..<3 {
+            let voice = UnifiedVoiceSession(kind: .parakeet)
+            let events = voice.events
+            try await voice.start(modelsRoot: modelsRoot)
+            voice.feeder.feed([Float](repeating: 0, count: 1600))
+            await voice.flush()
+            voice.stop()
+            for await event in events {
+                if case .final = event { Issue.record("unexpected transcript for silence") }
+            }
+        }
+    }
+
+    @Test(
         "Parakeet replay through the unified voice session returns a transcript",
         .enabled(if: hasParakeet, "needs the voice models in models/voice")
     )
@@ -91,7 +127,7 @@ private let onCI = ProcessInfo.processInfo.environment["CI"] != nil
         let driver = RealSession(
             micEnabled: false, modelsRoot: modelsRoot, voiceEngine: .parakeet
         )
-        let text = try await driver.voiceCheck(wav: fixtureWav)
+        let text = try await replay(driver)
         #expect(!text.isEmpty)
     }
 
@@ -103,7 +139,7 @@ private let onCI = ProcessInfo.processInfo.environment["CI"] != nil
         let driver = RealSession(
             micEnabled: false, modelsRoot: modelsRoot, voiceEngine: .appleSpeechAnalyzer
         )
-        let text = try await driver.voiceCheck(wav: fixtureWav)
+        let text = try await replay(driver)
         #expect(!text.isEmpty)
     }
 }
