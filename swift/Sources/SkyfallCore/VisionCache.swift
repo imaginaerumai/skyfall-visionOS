@@ -26,6 +26,38 @@ public final class VisionCache: @unchecked Sendable {
         let threshold: Double
         let window: Window?
         let generation: UInt64
+        var ocrFrame: OCRFrame?
+
+        /// Live OCR reads a second, higher-resolution capture. Two identical
+        /// display JPEGs can hide a change to the text in that capture.
+        func withOCRFrame(_ image: CGImage, in area: CGRect) -> Key? {
+            guard window != nil, !area.isEmpty, image.decode == nil,
+                let space = image.colorSpace, let pixels = image.dataProvider?.data,
+                CFDataGetLength(pixels) > 0
+            else { return nil }
+            var key = self
+            key.ocrFrame = OCRFrame(
+                area: area, width: image.width, height: image.height, bytesPerRow: image.bytesPerRow,
+                bitsPerPixel: image.bitsPerPixel, bitsPerComponent: image.bitsPerComponent,
+                bitmapInfo: image.bitmapInfo, colorSpace: space, intent: image.renderingIntent,
+                interpolate: image.shouldInterpolate, pixels: SHA256.hash(data: pixels as Data)
+            )
+            return key
+        }
+    }
+
+    struct OCRFrame: Equatable {
+        let area: CGRect
+        let width: Int
+        let height: Int
+        let bytesPerRow: Int
+        let bitsPerPixel: Int
+        let bitsPerComponent: Int
+        let bitmapInfo: CGBitmapInfo
+        let colorSpace: CGColorSpace
+        let intent: CGColorRenderingIntent
+        let interpolate: Bool
+        let pixels: SHA256.Digest
     }
 
     private struct Entry<Value> {

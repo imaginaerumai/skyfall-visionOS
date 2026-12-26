@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import SkyfallCore
 
-private final class ImageModel: Model {
+final class ImageModel: Model {
     let name = "image-test"
     let loadMs = 0.0
     var visionCacheGeneration: UInt64 = 0
@@ -164,7 +164,7 @@ private final class ImageModel: Model {
         guard case .ask? = decision.actions.first else { Issue.record("expected a question"); return }
     }
 
-    @Test("A live OCR point never outlives the read that found it")
+    @Test("A live OCR point cannot be reused from the display JPEG alone")
     func separateFrames() throws {
         let image = try source()
         defer { image.removeCapture() }

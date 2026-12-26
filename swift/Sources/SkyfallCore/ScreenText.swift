@@ -69,16 +69,24 @@ public func readScreenText(_ path: URL, limitMs: Int = 400) -> [ScreenLine] {
     } ?? []
 }
 
-/// Every line in one part of a display, `area` from 0 to 1, with frames on the
-/// whole of it. The model's picture of a large display is too small to read;
-/// this part is taken again in full size. nil when it cannot be.
-func readScreenText(on display: DisplayGeometry, area: CGRect, limitMs: Int = 600) -> [ScreenLine]? {
+/// Capture first so an identical crop can skip text recognition. The image
+/// and its reader live only for this request.
+struct ScreenTextFrame {
+    let image: CGImage
+    let area: CGRect
+    let read: () -> [ScreenLine]?
+}
+
+/// Take a full-size crop. The area and recognized lines use display coordinates from 0 to 1.
+func screenTextFrame(on display: DisplayGeometry, area: CGRect) -> ScreenTextFrame? {
     let part = area.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
     guard !part.isEmpty, let image = screenImage(display, maxWidth: SCREEN_TEXT_MAX_WIDTH, area: CGRect(
         x: part.minX * display.width, y: part.minY * display.height,
         width: part.width * display.width, height: part.height * display.height
     )) else { return nil }
-    return textReader.run(limitMs: limitMs) { recognizeLines(image).map { placed($0, in: part) } }
+    return ScreenTextFrame(image: image, area: part) {
+        textReader.run(limitMs: 600) { recognizeLines(image).map { placed($0, in: part) } }
+    }
 }
 
 /// A line read from one part of an image, where it is on the whole of it.

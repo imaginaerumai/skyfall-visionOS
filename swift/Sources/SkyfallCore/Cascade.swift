@@ -806,8 +806,8 @@ struct VisionSource {
         if let captureDir { try? FileManager.default.removeItem(at: captureDir) }
     }
 
-    /// Live OCR may take a second, higher-resolution frame. Always check
-    /// it anew and never store its point under the display JPEG's key.
+    /// Check the higher-resolution crop separately. Its point must never
+    /// be stored under the display JPEG's key alone.
     func writtenOrCached(
         _ cache: VisionCache?, key: VisionCache.Key?, model: any Model,
         read: () throws -> GroundPoint?
@@ -882,7 +882,8 @@ let PICKED_TEXT = "picked: "
 /// A line that does not say it word for word is the model's to pick.
 func writtenTarget(
     _ phrase: String, source: VisionSource, timings: inout Timings,
-    model: any Model, task: String, threshold: Double, readText: (URL) -> [ScreenLine],
+    model: any Model, args: ActArgs, key: VisionCache.Key?, readText: (URL) -> [ScreenLine],
+    captureText: (DisplayGeometry, CGRect) -> ScreenTextFrame? = screenTextFrame,
     onVerificationFailure: () -> Void
 ) throws -> GroundPoint? {
     let started = DispatchTime.now()
@@ -894,24 +895,39 @@ func writtenTarget(
             width: window.width / source.display.0, height: window.height / source.display.1
         )
     }
-    var lines: [ScreenLine]?
-    if let screen = source.screen, let area { lines = readScreenText(on: screen, area: area) }
-    let read = lines ?? readText(source.path)
+    var frameKey: VisionCache.Key?
+    let read: [ScreenLine]
+    if let screen = source.screen, let area, let frame = captureText(screen, area) {
+        let candidate = key?.withOCRFrame(frame.image, in: frame.area)
+        if let hit = args.visionCache?.ground(candidate, model: model) { return hit }
+        if let lines = frame.read() {
+            read = lines
+            frameKey = candidate
+        } else {
+            // A timeout may fall back to the JPEG. It cannot populate the crop cache.
+            read = readText(source.path)
+        }
+    } else {
+        read = readText(source.path)
+    }
+    let task = args.task
     // The whole name first: the phrase of "click My Fonts" is only "fonts".
     var line = Language.clickTarget(task).flatMap { lineSaying($0, in: read, area: area) }
         ?? lineSaying(phrase, in: read, area: area)
     let exact = line != nil
     if line == nil {
         line = try pickedLine(
-            task, in: read, area: area, model: model, threshold: threshold,
+            task, in: read, area: area, model: model, threshold: args.threshold,
             onVerificationFailure: onVerificationFailure
         )
     }
     guard let line else { return nil }
-    return GroundPoint(
+    let point = GroundPoint(
         y: Int64((line.frame.midY * 1000).rounded()), x: Int64((line.frame.midX * 1000).rounded()),
         raw: (exact ? "text: " : PICKED_TEXT) + line.text
     )
+    args.visionCache?.storeGround(frameKey, point, model: model)
+    return point
 }
 
 /// Parse one line of model output back into a key combo: "press cmd+t",
@@ -1943,7 +1959,7 @@ func routeTurn(
             let foundPoint = try source.writtenOrCached(cache, key: groundKey, model: model) {
                 try writtenTarget(
                     phrase, source: source, timings: &timings,
-                    model: model, task: args.task, threshold: args.threshold, readText: readText,
+                    model: model, args: args, key: groundKey, readText: readText,
                     onVerificationFailure: { verificationFailed = true }
                 )
             }
