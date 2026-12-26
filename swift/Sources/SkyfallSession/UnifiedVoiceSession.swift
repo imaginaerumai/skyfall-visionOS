@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import SkyfallCore
 import SkyfallVoice
+import Synchronization
 
 // ---------------------------------------------------------------------------
 // UnifiedVoiceSession — @MainActor voice session that abstracts both
@@ -13,7 +14,7 @@ import SkyfallVoice
 //   - SpeechDetector for native VAD on the Apple path
 //
 // RealSession feeds 16 kHz mono chunks through `feeder` from the audio
-// thread and consumes `events` (activity, partials, endpoints, finals).
+// thread and handles activity, partials, endpoints and finals synchronously.
 // Parakeet keeps the Silero VAD + partial-cadence pipeline; Apple uses
 // SpeechDetector and DictationTranscriber's streaming results.
 // ---------------------------------------------------------------------------
@@ -128,9 +129,28 @@ public enum UnifiedVoiceSessionError: Error, CustomStringConvertible {
 public final class UnifiedVoiceSession {
     public let kind: VoiceEngineKind
     public let feeder = VoiceAudioFeeder()
-    public let events: AsyncStream<VoicePipelineEvent>
 
-    private let eventContinuation: AsyncStream<VoicePipelineEvent>.Continuation
+    // Keep the stream accessible off the main actor. RealSession uses only
+    // the handler, so it never allocates a second queue of transcripts.
+    private struct EventStream {
+        var channel: (stream: AsyncStream<VoicePipelineEvent>, continuation: AsyncStream<VoicePipelineEvent>.Continuation)?
+        var stopped = false
+    }
+
+    private nonisolated let eventStream = Mutex(EventStream())
+
+    /// One stream, buffering from the first access. Read this property before
+    /// feeding audio to receive every event, even with a delayed iterator.
+    public nonisolated var events: AsyncStream<VoicePipelineEvent> {
+        eventStream.withLock { state in
+            if let channel = state.channel { return channel.stream }
+            let channel = AsyncStream<VoicePipelineEvent>.makeStream()
+            if state.stopped { channel.continuation.finish() }
+            state.channel = channel
+            return channel.stream
+        }
+    }
+
     private var handler: (@MainActor (VoicePipelineEvent) -> Void)?
 
     // Parakeet state (Sherpa)
@@ -155,7 +175,7 @@ public final class UnifiedVoiceSession {
     private var lastApplePartial = ""
     private var pendingAppleFinal: String?
     private var appleTranscriptEvents = 0
-    private var appleFinals: [String] = []
+    private var emittedAppleFinal = false
 
     private var silenceMs: Double = 300
     private var partialIntervalMs: Double = 1000
@@ -168,9 +188,6 @@ public final class UnifiedVoiceSession {
 
     public init(kind: VoiceEngineKind) {
         self.kind = kind
-        var continuation: AsyncStream<VoicePipelineEvent>.Continuation!
-        events = AsyncStream(bufferingPolicy: .unbounded) { continuation = $0 }
-        eventContinuation = continuation
         let (stream, audioContinuation) = AsyncStream<(generation: Int, samples: [Float])>.makeStream(
             bufferingPolicy: .unbounded
         )
@@ -273,7 +290,7 @@ public final class UnifiedVoiceSession {
         lastApplePartial = ""
         pendingAppleFinal = nil
         appleTranscriptEvents = 0
-        appleFinals = []
+        emittedAppleFinal = false
         decodeTail?.cancel()
         decodeTail = nil
 
@@ -309,7 +326,11 @@ public final class UnifiedVoiceSession {
         parakeetEngine = nil
         appleEngine?.stop()
         appleEngine = nil
-        eventContinuation.finish()
+        let continuation = eventStream.withLock { state in
+            state.stopped = true
+            return state.channel?.continuation
+        }
+        continuation?.finish()
     }
 
     // MARK: - Audio intake
@@ -502,7 +523,7 @@ public final class UnifiedVoiceSession {
     private func emitAppleFinal(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        appleFinals.append(trimmed)
+        emittedAppleFinal = true
         let started = uptimeMs()
         emit(.final(text: trimmed, decodeMs: 0, startedAt: started))
     }
@@ -537,7 +558,7 @@ public final class UnifiedVoiceSession {
         if let pending = pendingAppleFinal {
             pendingAppleFinal = nil
             emitAppleFinal(pending)
-        } else if appleFinals.isEmpty, !lastApplePartial.isEmpty {
+        } else if !emittedAppleFinal, !lastApplePartial.isEmpty {
             // No settled final arrived: promote the last partial so a
             // replay that ends mid-utterance still produces a transcript.
             emitAppleFinal(lastApplePartial)
@@ -556,8 +577,8 @@ public final class UnifiedVoiceSession {
         emit(.endpoint(startSample: start, endSample: end))
     }
 
-    private func emit(_ event: VoicePipelineEvent) {
+    func emit(_ event: VoicePipelineEvent) {
         handler?(event)
-        eventContinuation.yield(event)
+        eventStream.withLock { $0.channel?.continuation }?.yield(event)
     }
 }

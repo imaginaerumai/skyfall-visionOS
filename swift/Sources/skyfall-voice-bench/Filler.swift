@@ -247,7 +247,8 @@ struct Filler: AsyncParsableCommand {
         // one model spawn reused across every file.
         let modelsRoot = paths.repoRoot.appendingPathComponent("models")
         let driver = RealSession(
-            micEnabled: false, modelsRoot: modelsRoot, liveSettings: .showOnly(), voiceEngine: .parakeet
+            micEnabled: false, modelsRoot: modelsRoot, liveSettings: .showOnly(), voiceEngine: .parakeet,
+            retainAllTimelines: true
         )
         // The report compares request texts: keep the text.
         StageLog.shared.textOverride = true

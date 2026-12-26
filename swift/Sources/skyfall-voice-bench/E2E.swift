@@ -291,7 +291,8 @@ struct E2E: AsyncParsableCommand {
         // The real session: mic off (WAV replay feeds it), the fixture trees,
         // one model spawn reused across every file.
         let driver = RealSession(
-            micEnabled: false, modelsRoot: modelsRoot, liveSettings: .showOnly(), voiceEngine: .parakeet
+            micEnabled: false, modelsRoot: modelsRoot, liveSettings: .showOnly(), voiceEngine: .parakeet,
+            retainAllTimelines: true
         )
         // The cutoff report compares finals against commands: keep the text.
         StageLog.shared.textOverride = true

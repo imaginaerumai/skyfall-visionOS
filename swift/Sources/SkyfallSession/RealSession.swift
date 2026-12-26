@@ -676,6 +676,7 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
 
     // Round 10: the per-utterance stage timeline.
     var timeline: UtteranceTimeline?
+    private let retainAllTimelines: Bool
     private var completedTimelines: [UtteranceRecord] = []
 
     /// The speech engine this session transcribes with.
@@ -685,8 +686,10 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
         micEnabled: Bool = true, modelsRoot: URL? = nil,
         liveSettings: LiveSettings = LiveSettings(),
         actionLog: ActionLog = .shared,
-        voiceEngine: VoiceEngineKind? = nil
+        voiceEngine: VoiceEngineKind? = nil,
+        retainAllTimelines: Bool = false
     ) {
+        self.retainAllTimelines = retainAllTimelines
         self.micEnabled = micEnabled
         self.modelsRoot = modelsRoot ?? SkyfallCore.modelRoot()
         self.liveSettings = liveSettings
@@ -4794,7 +4797,8 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
         await resetVoiceSession()
     }
 
-    /// The completed utterance timelines, in order (bench / debug).
+    /// The latest completed utterance, or the full ordered history when
+    /// the benchmark opts into `retainAllTimelines` at initialization.
     public var completedTimelineRecords: [UtteranceRecord] {
         withLock { completedTimelines }
     }
@@ -4847,6 +4851,7 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
                 + "preview=\(timeline.previewShownMs ?? -1)"
         )
         let record = timeline.makeRecord(textEnabled: StageLog.shared.textEnabled)
+        if !retainAllTimelines { completedTimelines.removeAll(keepingCapacity: true) }
         completedTimelines.append(record)
         if self.timeline === timeline { self.timeline = nil }
         StageLog.shared.record(record)
