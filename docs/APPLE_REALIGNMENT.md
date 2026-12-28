@@ -61,8 +61,20 @@ This checks rendering without issuing live computer-control actions.
 The app is at `build/Skyfall.app`.
 It also launched successfully with `--demo` and was stopped after verification.
 Models and downloaded runtimes are local ignored files.
+For this Mac, the downloaded models were also copied to `~/Library/Application Support/Skyfall/models/` for normal app launches.
+The destination did not exist before installation.
+No existing model directory was overwritten.
 Gemma, Parakeet, and Silero files matched `config/models.lock`.
 The runtime libraries matched `config/runtime.lock`.
+
+Run the app normally with:
+
+```sh
+open build/Skyfall.app
+```
+
+Complete the first-run setup and grant Accessibility and Screen Recording yourself.
+Microphone permission is optional for voice input.
 
 The focused voice suite passed all ten tests with the downloaded runtime selected explicitly.
 It covered repeated Parakeet starts and stops, transcript meaning, silence, noise, and Apple SpeechAnalyzer replay.
