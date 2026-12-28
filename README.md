@@ -495,6 +495,12 @@ count for an agent's step.
 
 ## Benchmarks
 
+For a repeatable comparison of upstream and this fork on the same Mac, see
+[Compare the fork](docs/BENCHMARKING.md).
+The runner reports latency, task correctness, and sampled peak process memory side by side.
+The fork's refresh decisions and local validation are recorded in
+[Apple silicon realignment](docs/APPLE_REALIGNMENT.md).
+
 <p align="center">
   <img src="docs/images/speed-comparison.png" alt="Bar chart of median time to first action, Skyfall versus a leading open-source cloud agent: searching under 1 vs 1,194 ms, clicking 1,154 vs 1,660 ms, opening the find bar under 1 vs 1,170 ms, scrolling under 1 vs 6 ms. Below: first search after launch 122 ms; a full written answer 2.0 s, while the cloud agent shows its first text after 1.2 s; the right first action in 10 of 11 everyday requests, the other cannot be judged in preview" width="900">
 </p>

@@ -19,8 +19,9 @@ SKYFALL_REAL_MODEL=1 swift test   # + the three real-model tests
 
 ## Apple silicon checks
 
-Run on an Apple silicon Mac with macOS 27+ and Xcode 27+. An older OS can
-compile the bundles but fail to load the audio frameworks at test time.
+Run on an Apple silicon Mac with macOS 27+ and Xcode 27+.
+The recorded environment and remaining coverage are in
+[Apple silicon realignment](docs/APPLE_REALIGNMENT.md).
 
 ```sh
 (cd swift && swift test --no-parallel)
@@ -40,6 +41,9 @@ Check that `VoicePipelineTests` ran. Parakeet start/stop and replay tests
 require local voice assets. Apple speech replay requires installed speech
 assets and skips on CI. Also start and stop listening several times in the
 app to exercise the microphone.
+
+For the fixed task suite and side-by-side latency, correctness, and memory
+report, follow [Compare the fork](docs/BENCHMARKING.md).
 
 ## Conventions
 
