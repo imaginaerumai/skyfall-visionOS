@@ -160,6 +160,81 @@ private final class LabelModel: Model, @unchecked Sendable {
         #expect(pick?.element.x == (laterMatch ? 100 : nil))
     }
 
+    @Test("Routes that delegate to click preserve an overflow verification refusal", arguments: [Route.open, .decline])
+    func delegatedOverflowVerificationRefusal(_ route: Route) throws {
+        let model = LabelModel("Zebra")
+        model.routed = route
+        model.failNextVerification = true
+        let decision = try click("tap the odd widget", filler + [item("Zebra")], model)
+        #expect(model.calls.filter { $0 == "verify" }.count == 1)
+        guard case .ask? = decision.actions.first else { Issue.record("delegated refusal was lost"); return }
+        #expect(decision.requiresAnswer)
+        #expect(!decision.isDisputed)
+    }
+
+    private func laterStep(
+        _ part: String, _ target: Element, done: [String] = ["click Budget"], agrees: Bool = true
+    ) throws -> (clicked: String?, model: LabelModel) {
+        let model = LabelModel(target.label)
+        model.agrees = agrees
+        let step = try planNextStep(
+            goal: "open the budget and then " + part, done: done, elements: filler + [target], appName: "Test",
+            model: model
+        ).step
+        guard case .click(let element) = step else { return (nil, model) }
+        return (element.label, model)
+    }
+
+    @Test("A later step finds a target outside the first 51 elements too")
+    func laterStepOverflow() throws {
+        #expect(try laterStep("give the plan a thumbs up", item("Like")).clicked == "Like")
+    }
+
+    @Test("A later step's overflow pick passes the same checks")
+    func laterStepOverflowKeepsSafety() throws {
+        #expect(try laterStep("give the plan a thumbs up", item("Like"), agrees: false).clicked == nil)
+        // Nobody asked to delete, or for something new.
+        #expect(try laterStep("give the plan a thumbs up", item("Delete")).clicked == nil)
+        #expect(try laterStep("give the plan a thumbs up", item("New Folder")).clicked == nil)
+    }
+
+    @Test("A later-step verification failure asks instead of exploring or trying another part", arguments: [false, true])
+    func laterStepVerificationFailureStopsFallback(anotherPart: Bool) throws {
+        let model = LabelModel("Zebra")
+        model.failNextVerification = true
+        let screen = Array(filler.prefix(maxModelIds - 1)) + [item("Load more"), item("Zebra")]
+        let step = try planNextStep(
+            goal: "open the budget and then open the odd widget" + (anotherPart ? " and then press tab" : ""),
+            done: ["click Budget"], elements: screen, appName: "Test", model: model
+        ).step
+        #expect(model.calls.filter { $0 == "verify" }.count == 1)
+        guard case .ask(let question) = step else { Issue.record("verification failure did not stop fallback"); return }
+        #expect(question == "Which element did you mean?")
+    }
+
+    @Test("A later fully verified overflow batch can still supply the next step")
+    func laterStepVerifiedBatchWins() throws {
+        let model = LabelModel("Zebra")
+        model.failNextVerification = true
+        let screen = Array(filler.prefix(maxModelIds - 1)) + [item("Load more"), item("Zebra")]
+            + Array(filler.prefix(maxModelIds - 1)) + [item("Zebra", role: "AXRow", x: 100)]
+        let step = try planNextStep(
+            goal: "open the budget and then open the odd widget", done: ["click Budget"],
+            elements: screen, appName: "Test", model: model
+        ).step
+        #expect(model.calls.filter { $0 == "verify" }.count == 2)
+        guard case .click(let element) = step else { Issue.record("verified later batch was lost"); return }
+        #expect(element.role == "AXRow")
+        #expect(element.x == 100)
+    }
+
+    @Test("Before any step the rest of the screen is not scored again")
+    func firstPlannedStepSkipsOverflow() throws {
+        let first = try laterStep("give the plan a thumbs up", item("Like"), done: [])
+        #expect(first.clicked == nil)
+        #expect(first.model.calls.count { $0 == "decide" } <= 2)
+    }
+
     @Test("Relocation follows a unique control and refuses look-alikes")
     func relocation() {
         let target = item("Send", x: 100)

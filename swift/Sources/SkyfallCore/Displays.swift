@@ -113,6 +113,19 @@ func isUsableWindowFrame(_ frame: CGRect) -> Bool {
     frame.width >= 100 && frame.height >= 60
 }
 
+/// The window to treat as front, out of those on the screen, front to back.
+/// The first can be a helper window (a title-bar overlay, a small panel), so
+/// with several the focused one is taken. It must be in the list: a focused
+/// window can also be minimized, hidden or on another Space.
+func pickFrontWindowFrame(listed: [CGRect], focused: () -> CGRect?) -> CGRect? {
+    let usable = listed.filter(isUsableWindowFrame)
+    guard usable.count > 1, let focused = focused() else { return usable.first }
+    return usable.first {
+        abs($0.minX - focused.minX) <= 2 && abs($0.minY - focused.minY) <= 2
+            && abs($0.width - focused.width) <= 2 && abs($0.height - focused.height) <= 2
+    } ?? usable.first
+}
+
 /// Frontmost on-screen window of `pid` in Quartz global points.
 public func frontWindowFrame(pid: pid_t) -> CGRect? {
     frontWindow(pid: pid)?.frame
@@ -124,15 +137,15 @@ func frontWindow(pid: pid_t) -> (id: CGWindowID?, frame: CGRect)? {
     let info = CGWindowListCopyWindowInfo(
         [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
     ) as? [[String: Any]] ?? []
-    for window in info {
-        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner == pid else { continue }
-        let layer = window[kCGWindowLayer as String] as? Int ?? 0
-        guard layer == 0 else { continue }
-        guard let bounds = window[kCGWindowBounds as String] as? NSDictionary,
-            let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-            isUsableWindowFrame(frame)
-        else { continue }
+    let listed = info.compactMap { window -> (id: CGWindowID?, frame: CGRect)? in
+        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner == pid,
+            window[kCGWindowLayer as String] as? Int ?? 0 == 0,
+            let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+            let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary)
+        else { return nil }
         return (window[kCGWindowNumber as String] as? CGWindowID, frame)
     }
-    return nil
+    guard let frame = pickFrontWindowFrame(listed: listed.map { $0.frame }, focused: { focusedWindowFrame(pid: pid) })
+    else { return nil }
+    return listed.first { $0.frame == frame }
 }

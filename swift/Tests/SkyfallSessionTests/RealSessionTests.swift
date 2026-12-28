@@ -27,11 +27,14 @@ final class FakeModel: Model, @unchecked Sendable {
     /// The consistency check's answer; the click route accepts `decide` only
     /// when this agrees.
     var shuffledResult = ModelDecision(index: nil, p: 0)
+    var verification: VerifyResult?
+    private(set) var verifiedLabels: [String] = []
     /// Ordered `decide` answers popped before `decideResult` (the differs
     /// test: the speculation's decision, then the final's own).
     var decideQueue: [ModelDecision] = []
     /// Ordered `decideShuffled` answers popped before `shuffledResult`.
     var shuffledQueue: [ModelDecision] = []
+    private(set) var generatedPrompts: [String] = []
     var generateReply = "fake answer"
     /// Ordered `generate` answers popped before `generateReply`.
     var generateQueue: [String] = []
@@ -75,7 +78,13 @@ final class FakeModel: Model, @unchecked Sendable {
     }
     func prepareRouter(appName: String?, summary: String) throws -> Double { 0 }
     func route(_ task: String) throws -> RouteDecision { routeDecision }
+    func verify(label: String, role: String, task: String) throws -> VerifyResult {
+        guard let verification else { throw SkyfallError("unexpected verification") }
+        verifiedLabels.append(label)
+        return verification
+    }
     func generate(_ prompt: String, maxTokens: Int) throws -> String {
+        generatedPrompts.append(prompt)
         return generateQueue.isEmpty ? generateReply : generateQueue.removeFirst()
     }
     /// A reply written in pieces: each is the whole text so far. `onPart` runs
@@ -339,6 +348,34 @@ final class FakeModel: Model, @unchecked Sendable {
         #expect(abs((action.point?.x ?? -1) - 1.0) < 0.001)
         #expect(abs((action.point?.y ?? -1) - 1.0) < 0.001)
         #expect(events.lastResponse() == .completed)
+    }
+
+    @Test("An overflow verification failure keeps its refusal instead of taking a planned first step")
+    func verificationRefusalSurvivesFirstPlanner() async throws {
+        initializeCoreGraphics()
+        let elements = (0..<51).map { index in
+            Element(id: "?", role: "AXButton", label: "Row \(index)", x: 100, y: 100 + Double(index),
+                    width: 80, height: 20, enabled: true)
+        } + [Element(id: "?", role: "AXButton", label: "Zebra", x: 100, y: 200,
+                     width: 80, height: 20, enabled: true)]
+        let tree = FileManager.default.temporaryDirectory.appendingPathComponent("safety-refusal-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: tree) }
+        try elements.map { "\($0.role)|\($0.label)|\($0.x)|\($0.y)|\($0.width)|\($0.height)" }
+            .joined(separator: "\n").write(to: tree, atomically: true, encoding: .utf8)
+        let model = FakeModel()
+        model.decideQueue = [ModelDecision(index: nil, p: 0), ModelDecision(index: 0, p: 0.97)]
+        model.decideResult = ModelDecision(index: 0, p: 0.97)
+        model.shuffledResult = model.decideResult
+        let harness = LiveHarness(tree: tree, elements: elements, appName: "Test", model: model)
+        harness.driver.screenFollowUpProvider = { _, _ in .complete }
+        harness.enableLive()
+
+        harness.driver.submitRequest("tap the odd widget")
+        try await harness.collector.waitUntil(timeout: 15) { $0.lastResponse() != nil }
+
+        #expect(harness.collector.all.lastProposedAction()?.kind == .ask)
+        #expect(!harness.postedAnything())
+        #expect(model.decideCalls == 2)
     }
 
     // MARK: Answers while they are written

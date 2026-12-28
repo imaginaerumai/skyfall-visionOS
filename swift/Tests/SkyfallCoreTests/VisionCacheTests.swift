@@ -84,7 +84,37 @@ final class ImageModel: Model {
         #expect(model.grounds == (afterGround ? 1 : 0))
         #expect(decision.click == nil)
         guard case .ask? = decision.actions.first else { Issue.record("expected a retry"); return }
+        #expect(decision.requiresAnswer)
+        #expect(!decision.isDisputed)
         #expect(!FileManager.default.fileExists(atPath: file.path.path))
+    }
+
+    @Test("A capture identity mismatch cannot be replaced by a planner step", arguments: [Route.click, .answer])
+    func captureMismatchRequiresAnswer(_ route: Route) throws {
+        var timings = Timings()
+        let decision = try routeTurn(
+            route, model, args: args("Click the blue button"), elements: [], modelElements: [],
+            phrase: "blue", summary: "", note: nil, timings: &timings, frontApp: nil,
+            totalStarted: .now(), capture: { _, _, _ in nil }
+        )
+        guard case .ask? = decision.actions.first else { Issue.record("expected a retry"); return }
+        #expect(decision.requiresAnswer)
+        #expect(!decision.isDisputed)
+        #expect(model.grounds == 0)
+    }
+
+    @Test("Ordinary router and element uncertainty remains eligible for planning", arguments: [Route.ask, .click])
+    func ordinaryUncertaintyDoesNotRequireAnswer(_ route: Route) throws {
+        var request = args("Click the blue button")
+        request.noVision = true
+        var timings = Timings()
+        let decision = try routeTurn(
+            route, model, args: request, elements: [], modelElements: [],
+            phrase: "blue", summary: "", note: nil, timings: &timings, frontApp: nil, totalStarted: .now()
+        )
+        guard case .ask? = decision.actions.first else { Issue.record("expected uncertainty"); return }
+        #expect(!decision.requiresAnswer)
+        #expect(!decision.isDisputed)
     }
 
     @Test("A supplied image can yield a preview point without authorizing live input")
@@ -162,6 +192,8 @@ final class ImageModel: Model {
         #expect(model.grounds == 0)
         #expect(decision.click == nil)
         guard case .ask? = decision.actions.first else { Issue.record("expected a question"); return }
+        #expect(decision.requiresAnswer)
+        #expect(!decision.isDisputed)
     }
 
     @Test("A live OCR point cannot be reused from the display JPEG alone")
