@@ -12,6 +12,9 @@ The other version is the current checkout, including any local changes.
   The runner verifies their SHA-256 hashes against `config/models.lock` and `config/runtime.lock`.
 - Keep the baseline checkout clean.
   Its model lock, runtime lock and whole-task definitions must match this checkout exactly.
+- `~/Library/Application Support/Skyfall/custom-words.txt` must be absent or zero-byte.
+  Custom corrections can rewrite fixed requests, so even comments or whitespace cause rejection when the file is nonempty.
+  The runner checks file metadata before building and before publishing without reading or changing the file or personal settings.
 - Stop other model workloads before running.
   Keep the machine's power and thermal conditions comparable across repeated comparisons.
 - Allow enough time for two release builds and the model evaluations.
@@ -181,9 +184,18 @@ It leaves persisted model settings unchanged.
 Reported decoding flags are retained; missing legacy flags remain unknown.
 Reported incompatible decoding settings cause an error.
 
+Current speed JSON requires exactly one `results.first_model_request` sample and boolean `args.speculative_decoding_requested` and `args.speculative_decoding_effective` flags.
+A baseline must either contain this complete format or omit all three markers for the legacy format.
+Partial formats are rejected rather than interpreted as legacy.
+The first model sample must report a positive, finite `load_ms`; legacy baselines use the first click sample instead.
+An incorrect action with valid model-load timing remains a quality result, not a format error.
+
 The reproduction record includes source commits, dirty state, source and binary hashes, fixture IDs and hashes, model/runtime pins and command order.
 The runner rejects changed inputs during measurement.
 Missing, extra or duplicate task IDs, incompatible settings, invalid timings and malformed JSON fail the run rather than disappearing from the report.
+`provenance.custom_corrections` records the relative configuration path and its `absent` or `empty` state before builds and before publication.
+Metadata access errors, nonfiles and dangling links fail the run without replacing `latest`.
+The two metadata checks do not monitor intervening changes; do not edit custom corrections during a run.
 
 Share `summary.md` and the allowlisted `results.json` after reviewing them.
 Generated answers, model replies, task traces and chosen-action text are excluded from those files.

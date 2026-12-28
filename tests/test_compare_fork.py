@@ -1,4 +1,6 @@
 import copy
+from contextlib import contextmanager
+import io
 import json
 import sys
 import tempfile
@@ -15,7 +17,7 @@ MANIFEST = {"everyday": ["first", "skipped"], "tasks": ["mail", "refuse"]}
 
 def fixture(legacy=False):
     def row(ms):
-        return dict(run=1, ok=True, total_ms=ms, load_ms=100, stage="rule",
+        return dict(run=1, ok=True, total_ms=ms, load_ms=0, stage="rule",
                     first_text_ms=None, picked="PRIVATE GENERATED ANSWER")
 
     settings = dict(backend="ffi", runs=3, seed=1, threshold=.9, vision_cache=False,
@@ -26,9 +28,9 @@ def fixture(legacy=False):
     results["answer"][0]["first_text_ms"] = 4
     results["first_request"] = [dict(run=1, ok=True, first_request_ms=5, stage="rule")]
     if legacy:
-        results["click"][0]["total_ms"] = 1000
+        results["click"][0].update(total_ms=1000, load_ms=100)
     else:
-        results["first_model_request"] = [row(900)]
+        results["first_model_request"] = [dict(row(900), load_ms=100)]
         settings.update(speculative_decoding_requested=True, speculative_decoding_effective=True)
     everyday = [dict(id="first", outcome="CORRECT_INSTANT", ms=10, requires_instant=True,
                      fails_instant_check=False, full_task_supported=True, note="PRIVATE GENERATED ANSWER"),
@@ -149,6 +151,69 @@ class ComparisonTests(unittest.TestCase):
         with self.assertRaises((ValueError, KeyError)):
             bench.compare_results(baseline, current, MANIFEST)
 
+    def test_current_requires_all_new_format_markers_against_legacy_baseline(self):
+        markers = ("first_model_request", *bench.FLAGS)
+        for mask in range(1, 8):
+            current = fixture()
+            for index, key in enumerate(markers):
+                if mask & (1 << index):
+                    del current["speed"]["results" if index == 0 else "args"][key]
+            with self.subTest(missing=mask), self.assertRaises(ValueError):
+                bench.compare_results(fixture(True), current, MANIFEST)
+
+    def test_baseline_rejects_every_partial_new_format(self):
+        markers = ("first_model_request", *bench.FLAGS)
+        for mask in range(1, 7):
+            baseline = fixture()
+            for index, key in enumerate(markers):
+                if not mask & (1 << index):
+                    del baseline["speed"]["results" if index == 0 else "args"][key]
+            with self.subTest(present=mask), self.assertRaises(ValueError):
+                bench.compare_results(baseline, fixture(), MANIFEST)
+
+    def test_first_model_call_requires_a_positive_finite_engine_load(self):
+        for version in ("baseline", "current", "legacy"):
+            for value in (0, float("nan"), float("inf"), -1, None, "100", True):
+                baseline, current = fixture(version == "legacy"), fixture()
+                results = (current if version == "current" else baseline)["speed"]["results"]
+                results["click" if version == "legacy" else "first_model_request"][0]["load_ms"] = value
+                with self.subTest(version=version, load_ms=value), self.assertRaises(ValueError):
+                    bench.compare_results(baseline, current, MANIFEST)
+
+    def test_new_format_requires_singleton_first_model_sample_and_boolean_flags(self):
+        for version in ("baseline", "current"):
+            for count in (0, 2):
+                baseline, current = fixture(), fixture()
+                results = (baseline if version == "baseline" else current)["speed"]["results"]
+                results["first_model_request"] *= count
+                with self.subTest(version=version, count=count), self.assertRaises(ValueError):
+                    bench.compare_results(baseline, current, MANIFEST)
+        for key in bench.FLAGS:
+            for value in (None, 0, 1, "true"):
+                current = fixture()
+                current["speed"]["args"][key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    bench.compare_results(fixture(True), current, MANIFEST)
+
+    def test_valid_engine_load_with_wrong_first_action_remains_a_quality_result(self):
+        current = fixture()
+        current["speed"]["results"]["first_model_request"][0].update(ok=False, stage="none")
+        data = bench.compare_results(fixture(True), current, MANIFEST)
+        self.assertIn("speed: First model call (click)", data["regressions"])
+        self.assertEqual(data["versions"]["current"]["speed"]["Warm clicks"]["total"], 3)
+        self.assertEqual(data["versions"]["baseline"]["speed"]["Warm clicks"]["total"], 2)
+        self.assertEqual(data["versions"]["baseline"]["decoding"],
+                         {key: "not reported" for key in bench.FLAGS})
+
+    def test_legacy_unknown_decoding_does_not_constrain_current_boolean_flags(self):
+        for requested in (False, True):
+            for effective in (False, True):
+                current = fixture()
+                current["speed"]["args"].update(speculative_decoding_requested=requested,
+                                                speculative_decoding_effective=effective)
+                with self.subTest(requested=requested, effective=effective):
+                    bench.compare_results(fixture(True), current, MANIFEST)
+
     def test_continuation_must_use_the_same_task_definitions_as_fresh_requests(self):
         baseline, current = fixture(), fixture()
         for bundle in (baseline, current):
@@ -166,7 +231,18 @@ class ComparisonTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
-    def test_complete_run_publishes_redacted_pair_and_invalid_next_run_keeps_it(self):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        home_patch = patch.object(Path, "home", return_value=self.home)
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
+        self.custom_words = self.home / "Library/Application Support/Skyfall/custom-words.txt"
+        self.custom_words.parent.mkdir(parents=True)
+
+    @contextmanager
+    def runner(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             out = root / "build/comparison"
@@ -183,23 +259,144 @@ class RunnerTests(unittest.TestCase):
                     patch.object(bench, "baseline_checkout", return_value=root / "baseline"), \
                     patch.object(bench, "manifests", return_value=(MANIFEST, {})), \
                     patch.object(bench, "source_state", return_value={"commit": "abc", "dirty": False}), \
-                    patch.object(bench, "build", return_value=binary), \
-                    patch.object(bench, "measure", return_value=(bundles, [])), patch("builtins.print"):
-                self.assertEqual(bench.main(["--out", str(out), "--first", "fork"]), 0)
-                first_target = (out / "latest").readlink()
-                text = (out / "latest/summary.md").read_text()
-                saved = (out / "latest/results.json").read_text()
-                self.assertIn("Measured first: fork", text)
-                self.assertIn("<details>", text)
-                self.assertNotIn("PRIVATE", text + saved)
-                self.assertNotIn(str(root), text + saved)
-                self.assertEqual(json.loads(saved)["provenance"]["first"], "fork")
-                bundles[1]["tasks"]["results"].pop()
-                with self.assertRaises(SystemExit) as caught:
+                    patch.object(bench, "build", return_value=binary) as build, \
+                    patch.object(bench, "measure", return_value=(bundles, [])) as measure, patch("builtins.print"):
+                yield root, out, bundles, build, measure
+
+    def test_complete_run_publishes_redacted_pair_and_invalid_next_run_keeps_it(self):
+        with self.runner() as (root, out, bundles, _, _):
+            self.assertEqual(bench.main(["--out", str(out), "--first", "fork"]), 0)
+            first_target = (out / "latest").readlink()
+            text = (out / "latest/summary.md").read_text()
+            saved = (out / "latest/results.json").read_text()
+            self.assertIn("Measured first: fork", text)
+            self.assertIn("<details>", text)
+            self.assertNotIn("PRIVATE", text + saved)
+            self.assertNotIn(str(root), text + saved)
+            self.assertEqual(json.loads(saved)["provenance"]["first"], "fork")
+            bundles[1]["tasks"]["results"].pop()
+            with self.assertRaises(SystemExit) as caught:
+                bench.main(["--out", str(out)])
+            self.assertEqual(caught.exception.code, 1)
+            self.assertEqual((out / "latest").readlink(), first_target)
+            self.assertEqual((out / "latest/results.json").read_text(), saved)
+
+    def test_custom_corrections_absent_or_empty_are_checked_without_opening(self):
+        original_open = Path.open
+
+        def guarded_open(path, *args, **kwargs):
+            self.assertNotEqual(path, self.custom_words, "Custom corrections must never be opened.")
+            return original_open(path, *args, **kwargs)
+
+        for state in ("absent", "empty"):
+            with self.subTest(state=state), self.runner() as (_, out, _, _, _):
+                if state == "empty":
+                    self.custom_words.touch()
+                with patch.object(Path, "open", new=guarded_open):
+                    self.assertEqual(bench.main(["--out", str(out)]), 0)
+                data = json.loads((out / "latest/results.json").read_text())
+                self.assertEqual(data["provenance"]["custom_corrections"], dict(
+                    path="Library/Application Support/Skyfall/custom-words.txt", before=state, after=state))
+                self.assertEqual(self.custom_words.exists(), state == "empty")
+                if state == "empty":
+                    self.assertEqual(self.custom_words.read_bytes(), b"")
+
+    def test_nonempty_custom_corrections_reject_before_build_and_remain_unchanged(self):
+        for contents in (b"search = PRIVATE CORRECTION", b"# PRIVATE COMMENT\n", b"\n"):
+            with self.subTest(contents=contents), self.runner() as (_, out, _, build, measure):
+                self.custom_words.write_bytes(contents)
+                with patch("sys.stderr", new_callable=io.StringIO) as stderr, self.assertRaises(SystemExit) as caught:
                     bench.main(["--out", str(out)])
                 self.assertEqual(caught.exception.code, 1)
-                self.assertEqual((out / "latest").readlink(), first_target)
-                self.assertEqual((out / "latest/results.json").read_text(), saved)
+                build.assert_not_called()
+                measure.assert_not_called()
+                self.assertIn("Library/Application Support/Skyfall/custom-words.txt", stderr.getvalue())
+                self.assertNotIn("PRIVATE", stderr.getvalue())
+                self.assertNotIn(str(self.home), stderr.getvalue())
+                self.assertEqual(self.custom_words.read_bytes(), contents)
+                self.assertFalse((out / "latest").exists())
+
+    def test_custom_corrections_changed_during_run_preserve_latest_and_new_file(self):
+        with self.runner() as (_, out, bundles, _, measure):
+            self.assertEqual(bench.main(["--out", str(out)]), 0)
+            previous = (out / "latest").readlink()
+            saved = (out / "latest/results.json").read_bytes()
+
+            def contaminated(*args):
+                self.custom_words.write_bytes(b"new = PRIVATE LATEST CORRECTION")
+                return bundles, []
+
+            measure.side_effect = contaminated
+            with patch("sys.stderr", new_callable=io.StringIO) as stderr, self.assertRaises(SystemExit) as caught:
+                bench.main(["--out", str(out)])
+            self.assertEqual(caught.exception.code, 1)
+            self.assertNotIn("PRIVATE", stderr.getvalue())
+            self.assertEqual((out / "latest").readlink(), previous)
+            self.assertEqual((out / "latest/results.json").read_bytes(), saved)
+            self.assertEqual(self.custom_words.read_bytes(), b"new = PRIVATE LATEST CORRECTION")
+
+    def test_empty_config_created_during_run_records_both_checkpoints(self):
+        with self.runner() as (_, out, bundles, _, measure):
+            def create_empty(*args):
+                self.custom_words.touch()
+                return bundles, []
+
+            measure.side_effect = create_empty
+            self.assertEqual(bench.main(["--out", str(out)]), 0)
+            data = json.loads((out / "latest/results.json").read_text())
+            self.assertEqual(data["provenance"]["custom_corrections"], dict(
+                path="Library/Application Support/Skyfall/custom-words.txt", before="absent", after="empty"))
+
+    def test_custom_correction_metadata_error_after_measurement_preserves_latest(self):
+        with self.runner() as (_, out, bundles, _, measure):
+            self.assertEqual(bench.main(["--out", str(out)]), 0)
+            previous = (out / "latest").readlink()
+            saved = (out / "latest/results.json").read_bytes()
+            original_lstat = Path.lstat
+            measured = False
+
+            def deny_after_measurement(path, *args, **kwargs):
+                if measured and path == self.custom_words:
+                    raise PermissionError("PRIVATE inaccessible path")
+                return original_lstat(path, *args, **kwargs)
+
+            def complete_measurement(*args):
+                nonlocal measured
+                measured = True
+                return bundles, []
+
+            measure.side_effect = complete_measurement
+            with patch.object(Path, "lstat", new=deny_after_measurement), \
+                    patch("sys.stderr", new_callable=io.StringIO) as stderr, self.assertRaises(SystemExit) as caught:
+                bench.main(["--out", str(out)])
+            self.assertEqual(caught.exception.code, 1)
+            self.assertNotIn("PRIVATE", stderr.getvalue())
+            self.assertNotIn(str(self.home), stderr.getvalue())
+            self.assertEqual((out / "latest").readlink(), previous)
+            self.assertEqual((out / "latest/results.json").read_bytes(), saved)
+
+    def test_custom_correction_metadata_errors_and_nonfiles_fail_closed(self):
+        original_lstat = Path.lstat
+
+        def denied(path, *args, **kwargs):
+            if path == self.custom_words:
+                raise PermissionError("PRIVATE inaccessible path")
+            return original_lstat(path, *args, **kwargs)
+
+        for state in ("denied", "directory", "dangling"):
+            with self.subTest(state=state), self.runner() as (_, out, _, build, measure):
+                if state == "directory":
+                    self.custom_words.mkdir()
+                elif state == "dangling":
+                    self.custom_words.rmdir()
+                    self.custom_words.symlink_to("missing-private-target")
+                with patch.object(Path, "lstat", new=denied if state == "denied" else original_lstat), \
+                        patch("sys.stderr", new_callable=io.StringIO) as stderr, self.assertRaises(SystemExit) as caught:
+                    bench.main(["--out", str(out)])
+                self.assertEqual(caught.exception.code, 1)
+                self.assertNotIn("PRIVATE", stderr.getvalue())
+                build.assert_not_called()
+                measure.assert_not_called()
 
     def test_all_workloads_are_serial_memguarded_and_model_root_is_explicit(self):
         calls = []

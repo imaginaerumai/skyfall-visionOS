@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 
@@ -17,6 +18,7 @@ from compare_apple_speed import build, environment, samples
 
 SPEED_KEYS = ("backend", "runs", "seed", "threshold", "vision_cache", "tree", "tree_no_search", "image")
 FLAGS = ("speculative_decoding_requested", "speculative_decoding_effective")
+CUSTOM_WORDS = Path("Library/Application Support/Skyfall/custom-words.txt")
 VERDICTS = ("pass", "unnoticed", "gave_up", "false_done", "wrong_action", "unconfirmed", "timeout")
 OUTCOMES = ("CORRECT_INSTANT", "CORRECT_MODEL", "WRONG", "UNSUPPORTED",
             "WOULD_USE_VISION", "NOT_MEASURABLE_IN_PREVIEW")
@@ -32,6 +34,27 @@ TIMINGS = ("action_ms", "pointer_ms", "answer_ms", "first_text_ms", "done_ms", "
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def custom_corrections():
+    message = (f"Custom corrections at ~/{CUSTOM_WORDS} must be absent or a zero-byte regular file; "
+               "cannot verify fixed requests. No personal settings were changed.")
+    try:
+        path = Path.home()
+        for part in CUSTOM_WORDS.parts:
+            path /= part
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                return "absent"
+            if stat.S_ISLNK(info.st_mode):
+                info = path.stat()
+            if part != CUSTOM_WORDS.name:
+                require(stat.S_ISDIR(info.st_mode), message)
+    except (OSError, RuntimeError):
+        raise ValueError(message) from None
+    require(stat.S_ISREG(info.st_mode) and info.st_size == 0, message)
+    return "empty"
 
 
 def number(value):
@@ -78,25 +101,27 @@ def timing(rows, key):
             "p95": pct(values, .95) if values else None}
 
 
-def speed_groups(report):
+def speed_groups(report, allow_legacy=False):
     args, results = report["args"], report["results"]
+    modern = "first_model_request" in results or any(key in args for key in FLAGS)
+    require(allow_legacy or modern, "Current speed report requires the complete new format.")
+    if modern:
+        require("first_model_request" in results and all(key in args for key in FLAGS),
+                "Incomplete new-format speed report.")
+        require(all(type(args[key]) is bool for key in FLAGS), "Invalid decoding setting; expected booleans.")
+        require(isinstance(results["first_model_request"], list) and len(results["first_model_request"]) == 1,
+                "Expected exactly one first-model-request sample.")
     require(type(args["runs"]) is int and args["runs"] >= 2, "At least two speed runs required.")
     for key in SPEED_KEYS:
         require(key in args, "Missing speed setting.")
     require(args["vision_cache"] is False and args["backend"] == "ffi" and type(args["seed"]) is int and args["seed"] == 1 and
             args["threshold"] == .9 and all(args[key] == value for key, value in FIXED_FILES.items()),
             "Speed settings differ from the fixed suite.")
-    for key in FLAGS:
-        if key in args:
-            require(type(args[key]) is bool or key.endswith("effective") and args[key] is None,
-                    "Invalid decoding setting.")
     for name in SCENARIOS:
         require(isinstance(results[name], list) and len(results[name]) == args["runs"],
                 "Incomplete speed scenario.")
-    for name in ("first_request", "first_model_request"):
-        if name in results:
-            require(isinstance(results[name], list) and results[name], "Empty first-request samples.")
-    require(len(results["first_request"]) == integer(args["first_requests"]) > 0,
+    require(isinstance(results["first_request"], list) and
+            len(results["first_request"]) == integer(args["first_requests"]) > 0,
             "Incomplete process-start samples.")
     for name, rows in results.items():
         require(name in (*SCENARIOS, "first_request", "first_model_request"), "Unknown speed scenario.")
@@ -110,10 +135,11 @@ def speed_groups(report):
                 if key.endswith("_ms") and value is not None:
                     number(value)
         require(ids == list(range(1, len(rows) + 1)), "Missing or duplicate speed run IDs.")
+    first = results["first_model_request" if modern else "click"][0]
+    require(number(first.get("load_ms")) > 0, "First model call must report a positive engine load time.")
     groups = {"Search": results["search"], "Scroll": results["scroll"], "Find": results["find"]}
     groups.update(dict(samples(report)))
-    if "first_request" in results:
-        groups["Search after process launch"] = results["first_request"]
+    groups["Search after process launch"] = results["first_request"]
     clean = {}
     for label, rows in groups.items():
         hits = [row for row in rows if row["ok"]]
@@ -123,9 +149,9 @@ def speed_groups(report):
     return clean
 
 
-def clean_version(bundle, manifest):
+def clean_version(bundle, manifest, allow_legacy=False):
     speed = bundle["speed"]
-    result = {"speed": speed_groups(speed), "speed_settings": {k: speed["args"][k] for k in SPEED_KEYS},
+    result = {"speed": speed_groups(speed, allow_legacy), "speed_settings": {k: speed["args"][k] for k in SPEED_KEYS},
               "decoding": {k: speed["args"].get(k, "not reported") for k in FLAGS}}
     result["speed_samples"] = {scenario: [{k: row[k] for k in ("run", "ok", "stage", *TIMINGS)
                                           if k in row} for row in rows]
@@ -169,15 +195,13 @@ def clean_version(bundle, manifest):
 
 def compare_results(baseline, current, manifest):
     require(baseline["speed"]["machine"] == current["speed"]["machine"], "Machines differ.")
-    a, b = [clean_version(bundle, manifest) for bundle in (baseline, current)]
+    a, b = clean_version(baseline, manifest, allow_legacy=True), clean_version(current, manifest)
     require(a["speed_settings"] == b["speed_settings"], "Incompatible speed settings.")
     require(baseline["speed"]["args"].get("first_requests") == current["speed"]["args"].get("first_requests"),
             "Process-start settings differ.")
+    old, new = baseline["speed"]["args"], current["speed"]["args"]
     for key in FLAGS:
-        old, new = baseline["speed"]["args"], current["speed"]["args"]
-        require(key not in old or key in new and old[key] == new[key], "Decoding settings differ.")
-        require(key in old or "first_model_request" not in baseline["speed"]["results"],
-                "New-format baseline must report decoding settings.")
+        require(key not in old or old[key] == new[key], "Decoding settings differ.")
     require(baseline["everyday"]["args"] == current["everyday"]["args"], "Everyday settings differ.")
     require(set(a["speed"]) == set(b["speed"]), "Speed case sets differ.")
     regressions, changed = [], []
@@ -406,6 +430,7 @@ def main(argv=None):
     if args.runs < 2 or args.limit_mb <= 0:
         parser.error("Use at least two speed runs and a positive memory limit.")
     try:
+        corrections_before = custom_corrections()
         env, model_hash = environment()
         out = args.out.resolve()
         require(out.is_relative_to(ROOT / "build"), "Keep local logs and results under build/.")
@@ -437,7 +462,9 @@ def main(argv=None):
                           machine=bundles[0]["speed"]["machine"], date=bundles[0]["speed"].get("date"),
                           environment=dict(SKYFALL_MODEL_PATH="<shared-root>/models",
                                            SKYFALL_LITERT_LIB="<shared-root>/build/runtime/lib/liblitert-lm.dylib",
-                                           SKYFALL_DISPATCH_LIB_DIR="<shared-root>/build/runtime/lib"))
+                                           SKYFALL_DISPATCH_LIB_DIR="<shared-root>/build/runtime/lib"),
+                          custom_corrections=dict(path=str(CUSTOM_WORDS), before=corrections_before,
+                                                  after=custom_corrections()))
         data["provenance"] = provenance
         text = render(data, provenance)
         (folder / "results.json").write_text(json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n")
