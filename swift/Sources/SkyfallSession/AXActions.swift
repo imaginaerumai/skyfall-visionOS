@@ -33,18 +33,22 @@ public enum AXActions {
 
     /// Press the element under `point` whose label matches, when it supports
     /// AXPress (a vision target has no walked element).
-    public static func press(at point: CGPoint, pid: pid_t, label: String?) -> Bool {
+    public static func press(
+        at point: CGPoint, pid: pid_t, label: String?, beforePress: () -> Bool = { true }
+    ) -> Bool {
         guard AXIsProcessTrusted() else { return false }
         guard let hit = element(at: point, pid: pid, label: label) else { return false }
-        return press(hit)
+        return press(hit, beforePress: beforePress)
     }
 
-    private static func press(_ element: AXUIElement) -> Bool {
+    private static func press(_ element: AXUIElement, beforePress: () -> Bool = { true }) -> Bool {
         AXUIElementSetMessagingTimeout(element, messagingTimeout)
         var actions: CFArray?
         guard AXUIElementCopyActionNames(element, &actions) == .success,
             let names = actions as? [String], names.contains(kAXPressAction as String)
         else { return false }
+        // Looking up the hit and its actions can block on another process.
+        guard beforePress() else { return false }
         switch AXUIElementPerformAction(element, kAXPressAction as CFString) {
         case .success:
             return true

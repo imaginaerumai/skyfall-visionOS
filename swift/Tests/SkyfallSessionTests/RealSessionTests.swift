@@ -350,6 +350,34 @@ final class FakeModel: Model, @unchecked Sendable {
         #expect(events.lastResponse() == .completed)
     }
 
+    @Test("An overflow verification failure keeps its refusal instead of taking a planned first step")
+    func verificationRefusalSurvivesFirstPlanner() async throws {
+        initializeCoreGraphics()
+        let elements = (0..<51).map { index in
+            Element(id: "?", role: "AXButton", label: "Row \(index)", x: 100, y: 100 + Double(index),
+                    width: 80, height: 20, enabled: true)
+        } + [Element(id: "?", role: "AXButton", label: "Zebra", x: 100, y: 200,
+                     width: 80, height: 20, enabled: true)]
+        let tree = FileManager.default.temporaryDirectory.appendingPathComponent("safety-refusal-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: tree) }
+        try elements.map { "\($0.role)|\($0.label)|\($0.x)|\($0.y)|\($0.width)|\($0.height)" }
+            .joined(separator: "\n").write(to: tree, atomically: true, encoding: .utf8)
+        let model = FakeModel()
+        model.decideQueue = [ModelDecision(index: nil, p: 0), ModelDecision(index: 0, p: 0.97)]
+        model.decideResult = ModelDecision(index: 0, p: 0.97)
+        model.shuffledResult = model.decideResult
+        let harness = LiveHarness(tree: tree, elements: elements, appName: "Test", model: model)
+        harness.driver.screenFollowUpProvider = { _, _ in .complete }
+        harness.enableLive()
+
+        harness.driver.submitRequest("tap the odd widget")
+        try await harness.collector.waitUntil(timeout: 15) { $0.lastResponse() != nil }
+
+        #expect(harness.collector.all.lastProposedAction()?.kind == .ask)
+        #expect(!harness.postedAnything())
+        #expect(model.decideCalls == 2)
+    }
+
     // MARK: Answers while they are written
 
     private func answeringModel() -> FakeModel {

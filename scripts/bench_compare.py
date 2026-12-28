@@ -99,9 +99,20 @@ def speed_table(ours: dict, zero: dict, measured: dict) -> str:
     return "\n".join(rows)
 
 
-def engine_load_ms(ours: dict) -> float:
-    """The speed run's one engine load, stamped on its model scenarios."""
-    return next(r["load_ms"] for r in ours["results"]["click"] if r.get("load_ms") is not None)
+def model_start(ours: dict) -> str:
+    """The first model request is separate from the five fresh-process searches."""
+    results = ours["results"]
+    cold = results.get("first_model_request")
+    if not cold:
+        # Legacy reports copied one load duration onto every warm click.
+        load = next((r["load_ms"] for r in results["click"] if r.get("load_ms") is not None), None)
+        return ("This older run included the first model request in the scenario times."
+                + (f" The engine loaded in {load:.0f} ms." if load is not None else ""))
+    first = cold[0]
+    return (f"The first model request (click, {'hit' if first['ok'] else 'miss'}) "
+            f"took {first['total_ms']:.0f} ms. Of that, {first['ready_wait_ms']:.0f} ms "
+            f"went to waiting for the engine, including {first['load_ms']:.0f} ms "
+            "of engine creation. This sample is excluded from the warm percentiles.")
 
 
 def first_request_table(ours: dict, planner: dict) -> str:
@@ -198,7 +209,7 @@ def main() -> int:
         "acknowledges, through the whole pipeline (STT endpoint, planner, "
         "safety gate, simulated app), 20 runs per scenario. Skyfall measures "
         "from tree parse to the first proposed action of the decision cascade "
-        "— real local model, preview only, no speech and no injection — "
+        "(real local model, preview only, no speech and no injection), "
         f"{runs}{seed_text}. The two zero-model baseline columns bound "
         "its pipeline overhead; the measured-model column adds its recorded "
         "model and decider medians."
@@ -210,11 +221,9 @@ def main() -> int:
     out.append("")
     out.append(
         "The baseline's number injects a 1500 ms app-server start on a hosted "
-        "planner stand-in; Skyfall's is five fresh processes (release build). The "
-        "instant layer answers this search, so Skyfall loads no model here; a "
-        "first request that needs the model also waits for the engine, which "
-        f"took {engine_load_ms(ours):.0f} ms to load in this run (compile cached)."
+        "planner stand-in. Skyfall runs the search in five fresh processes."
     )
+    out.append(model_start(ours))
     out.append("")
     out.append(first_request_table(ours, planner))
     out.append("")

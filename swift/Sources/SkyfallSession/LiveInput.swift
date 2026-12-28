@@ -608,7 +608,10 @@ public final class LiveInputController: @unchecked Sendable {
     /// Returns false, without a click, when `goesOn` is false by the time the
     /// pointer is there. `atOnce` leaves out the way there.
     @discardableResult
-    public func click(at point: CGPoint, atOnce: Bool = false, while goesOn: () -> Bool = { true }) -> Bool {
+    public func click(
+        at point: CGPoint, atOnce: Bool = false,
+        beforeMouseDown: () -> Bool = { true }, while goesOn: () -> Bool = { true }
+    ) -> Bool {
         if atOnce {
             guard goesOn() else { return false }
             moveMouse(to: point)
@@ -616,6 +619,7 @@ public final class LiveInputController: @unchecked Sendable {
         } else {
             guard easeMouseTo(point, while: goesOn) else { return false }
         }
+        guard beforeMouseDown() else { return false }
         mouseDown(at: point)
         if poster is CGEventPoster { Thread.sleep(forTimeInterval: 0.015) }
         mouseUp(at: point)

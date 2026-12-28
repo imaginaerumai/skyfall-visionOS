@@ -19,6 +19,7 @@ private final class Counter: @unchecked Sendable {
 private final class LabelModel: Model, @unchecked Sendable {
     let wanted: String
     var agrees = true
+    var failNextVerification = false
     private(set) var calls: [String] = []
     private(set) var tasks: [String] = []
     private(set) var generated = 0
@@ -43,7 +44,12 @@ private final class LabelModel: Model, @unchecked Sendable {
     func route(_ task: String) throws -> RouteDecision { RouteDecision(route: routed, p: 0.95) }
     func generate(_ prompt: String, maxTokens: Int) throws -> String { generated += 1; return "not on this screen" }
     func verify(label: String, role: String, task: String) throws -> VerifyResult {
-        VerifyResult(text: "yes", pYes: 0.95, firstTokenMs: 0, totalMs: 0)
+        calls.append("verify")
+        if failNextVerification {
+            failNextVerification = false
+            throw SkyfallError("verification failed")
+        }
+        return VerifyResult(text: "yes", pYes: 0.95, firstTokenMs: 0, totalMs: 0)
     }
 }
 
@@ -135,6 +141,51 @@ private final class LabelModel: Model, @unchecked Sendable {
         guard case .ask? = decision.actions.first else { Issue.record("expected an ask"); return }
     }
 
+    @Test("An overflow verification error skips that pick and allows a later verified batch", arguments: [false, true])
+    func overflowVerificationError(laterMatch: Bool) throws {
+        let model = LabelModel("Zebra")
+        model.failNextVerification = true
+        var args = ActArgs(
+            task: "tap the odd widget", treeFile: nil, image: nil, threshold: 0.9, noVision: false, shortlist: nil,
+            model: URL(fileURLWithPath: "/none"), litertLib: nil, dispatchDir: nil
+        )
+        args.overflow = [item("Zebra", x: 10)] + filler.prefix(maxModelIds - 1)
+        if laterMatch { args.overflow.append(item("Zebra", x: 100)) }
+        var note: String?
+        var timings = Timings()
+        var failed = false
+        let pick = try overflowPick(model, args: args, note: &note, timings: &timings) { failed = true }
+        #expect(failed)
+        #expect(model.calls.filter { $0 == "verify" }.count == (laterMatch ? 2 : 1))
+        #expect(pick?.element.x == (laterMatch ? 100 : nil))
+    }
+
+    @Test("Routes that delegate to click preserve an overflow verification refusal", arguments: [Route.open, .decline])
+    func delegatedOverflowVerificationRefusal(_ route: Route) throws {
+        let model = LabelModel("Zebra")
+        model.routed = route
+        model.failNextVerification = true
+        let decision = try click("tap the odd widget", filler + [item("Zebra")], model)
+        #expect(model.calls.filter { $0 == "verify" }.count == 1)
+        guard case .ask? = decision.actions.first else { Issue.record("delegated refusal was lost"); return }
+        #expect(decision.requiresAnswer)
+        #expect(!decision.isDisputed)
+    }
+
+    @Test("Delegated routes cannot let the planner click the same disputed control", arguments: [Route.click, .open, .decline])
+    func delegatedDisputedPick(_ route: Route) throws {
+        let model = LabelModel("Zebra")
+        model.routed = route
+        model.agrees = false
+        let decision = try click("tap the odd widget", [item("Zebra")], model)
+        let element = try #require(decision.element)
+        guard case .ask? = decision.actions.first else { Issue.record("disputed pick was not kept"); return }
+        #expect(decision.requiresAnswer)
+        #expect(decision.isDisputed)
+        #expect(decision.disputes(Decision(actions: [.click(element: element, x: 30, y: 20)])))
+        #expect(!decision.disputes(Decision(actions: [.click(element: item("Other"), x: 30, y: 20)])))
+    }
+
     private func laterStep(
         _ part: String, _ target: Element, done: [String] = ["click Budget"], agrees: Bool = true
     ) throws -> (clicked: String?, model: LabelModel) {
@@ -159,6 +210,36 @@ private final class LabelModel: Model, @unchecked Sendable {
         // Nobody asked to delete, or for something new.
         #expect(try laterStep("give the plan a thumbs up", item("Delete")).clicked == nil)
         #expect(try laterStep("give the plan a thumbs up", item("New Folder")).clicked == nil)
+    }
+
+    @Test("A later-step verification failure asks instead of exploring or trying another part", arguments: [false, true])
+    func laterStepVerificationFailureStopsFallback(anotherPart: Bool) throws {
+        let model = LabelModel("Zebra")
+        model.failNextVerification = true
+        let screen = Array(filler.prefix(maxModelIds - 1)) + [item("Load more"), item("Zebra")]
+        let step = try planNextStep(
+            goal: "open the budget and then open the odd widget" + (anotherPart ? " and then press tab" : ""),
+            done: ["click Budget"], elements: screen, appName: "Test", model: model
+        ).step
+        #expect(model.calls.filter { $0 == "verify" }.count == 1)
+        guard case .ask(let question) = step else { Issue.record("verification failure did not stop fallback"); return }
+        #expect(question == "Which element did you mean?")
+    }
+
+    @Test("A later fully verified overflow batch can still supply the next step")
+    func laterStepVerifiedBatchWins() throws {
+        let model = LabelModel("Zebra")
+        model.failNextVerification = true
+        let screen = Array(filler.prefix(maxModelIds - 1)) + [item("Load more"), item("Zebra")]
+            + Array(filler.prefix(maxModelIds - 1)) + [item("Zebra", role: "AXRow", x: 100)]
+        let step = try planNextStep(
+            goal: "open the budget and then open the odd widget", done: ["click Budget"],
+            elements: screen, appName: "Test", model: model
+        ).step
+        #expect(model.calls.filter { $0 == "verify" }.count == 2)
+        guard case .click(let element) = step else { Issue.record("verified later batch was lost"); return }
+        #expect(element.role == "AXRow")
+        #expect(element.x == 100)
     }
 
     @Test("Before any step the rest of the screen is not scored again")

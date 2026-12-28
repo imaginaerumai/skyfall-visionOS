@@ -98,9 +98,12 @@ func resolveTargetDisplay(
 /// The display that owns the front window of `pid`, else the display under
 /// the pointer, else the main display.
 public func targetDisplay(pid: pid_t? = nil) -> DisplayGeometry {
+    targetDisplay(window: pid.flatMap { frontWindowFrame(pid: $0) })
+}
+
+func targetDisplay(window: CGRect?) -> DisplayGeometry {
     let displays = activeDisplays()
     guard !displays.isEmpty else { return mainDisplayGeometry() }
-    let window = pid.flatMap { frontWindowFrame(pid: $0) }
     return resolveTargetDisplay(displays: displays, window: window, mouse: NSEvent.mouseLocation) ?? displays[0]
 }
 
@@ -125,15 +128,24 @@ func pickFrontWindowFrame(listed: [CGRect], focused: () -> CGRect?) -> CGRect? {
 
 /// Frontmost on-screen window of `pid` in Quartz global points.
 public func frontWindowFrame(pid: pid_t) -> CGRect? {
+    frontWindow(pid: pid)?.frame
+}
+
+/// Read the identity and frame from the same window list. A missing ID
+/// still allows display selection, but rules out reusing a vision result.
+func frontWindow(pid: pid_t) -> (id: CGWindowID?, frame: CGRect)? {
     let info = CGWindowListCopyWindowInfo(
         [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
     ) as? [[String: Any]] ?? []
-    let listed = info.compactMap { window -> CGRect? in
+    let listed = info.compactMap { window -> (id: CGWindowID?, frame: CGRect)? in
         guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner == pid,
             window[kCGWindowLayer as String] as? Int ?? 0 == 0,
-            let bounds = window[kCGWindowBounds as String] as? NSDictionary
+            let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+            let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary)
         else { return nil }
-        return CGRect(dictionaryRepresentation: bounds as CFDictionary)
+        return (window[kCGWindowNumber as String] as? CGWindowID, frame)
     }
-    return pickFrontWindowFrame(listed: listed) { focusedWindowFrame(pid: pid) }
+    guard let frame = pickFrontWindowFrame(listed: listed.map { $0.frame }, focused: { focusedWindowFrame(pid: pid) })
+    else { return nil }
+    return listed.first { $0.frame == frame }
 }

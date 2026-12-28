@@ -609,10 +609,15 @@ public func planNextStep(
             args.overflow = overflow
             var note: String?
             var timings = Timings()
-            if let found = try overflowPick(model, args: args, note: &note, timings: &timings),
+            var verificationFailed = false
+            if let found = try overflowPick(
+                model, args: args, note: &note, timings: &timings,
+                onVerificationFailure: { verificationFailed = true }
+            ),
                 !isUncalledFor(found.element, p: found.p, for: part) {
                 return click(found.element, p: found.p)
             }
+            if verificationFailed { return PlannedStep(step: .ask("Which element did you mean?")) }
         }
         // Nothing here for this part. If no step was taken yet it is still
         // ahead; otherwise the words may just differ, so try the next part.

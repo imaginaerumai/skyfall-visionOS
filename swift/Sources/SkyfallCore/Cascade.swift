@@ -21,7 +21,10 @@ public enum Stage: String, Sendable {
 }
 
 public struct Timings: Sendable {
+    /// Engine construction for this decision (zero on reuse, nil for rules).
     public var loadMs: Double?
+    /// Caller wait including construction, mailbox delay and contention.
+    public var readyWaitMs: Double?
     public var axWalkMs: Double?
     public var ruleMs: Double?
     public var prepareMs: Double?
@@ -36,7 +39,7 @@ public struct Timings: Sendable {
     public var safetyMs: Double?
     /// The verification conversation (does the click perform the request?).
     public var verifyMs: Double?
-    /// The vision answer conversation, to the first token.
+    /// Time to finish the answer conversation (text or image).
     public var answerMs: Double?
     /// From the start of the decision to the first text of an answer.
     public var firstTextMs: Double?
@@ -50,6 +53,7 @@ public struct Timings: Sendable {
         }
         return .object([
             ("load_ms", opt(loadMs)),
+            ("ready_wait_ms", opt(readyWaitMs)),
             ("ax_walk_ms", opt(axWalkMs)),
             ("rule_ms", opt(ruleMs)),
             ("prepare_ms", opt(prepareMs)),
@@ -86,6 +90,13 @@ public struct VisionInfo: Sendable {
     /// The surface the grid was mapped onto, in points (or image pixels).
     public var displayWidth: Double
     public var displayHeight: Double
+    // Keep the live window identity local, including across a confirmation.
+    var window: VisionCache.Window?
+
+    public var targetWindowIsCurrent: Bool {
+        // A supplied image can be previewed, but cannot authorize a desktop click.
+        window?.isCurrent { visionDisplay().window } == true
+    }
 
     public var jsonValue: JSONValue {
         .object([
@@ -873,23 +884,69 @@ struct VisionSource {
     var captureDir: URL?
     /// The display the picture was taken of; nil for a given image.
     var screen: DisplayGeometry?
+    /// Only known if the front window stayed put during capture.
+    var window: VisionCache.Window?
+
+    func removeCapture() {
+        if let captureDir { try? FileManager.default.removeItem(at: captureDir) }
+    }
+
+    /// Check the higher-resolution crop separately. Its point must never
+    /// be stored under the display JPEG's key alone.
+    func writtenOrCached(
+        _ cache: VisionCache?, key: VisionCache.Key?, model: any Model,
+        read: () throws -> GroundPoint?
+    ) rethrows -> GroundPoint? {
+        let cached = cache?.ground(key, model: model)
+        if screen == nil, let cached { return cached }
+        guard let written = try read() else { return cached }
+        if screen == nil { cache?.storeGround(key, written, model: model) }
+        return written
+    }
 }
 
-func visionSource(args: ActArgs, timings: inout Timings) throws -> VisionSource {
+private func visionDisplay() -> (screen: DisplayGeometry, window: VisionCache.Window?) {
+    let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    let front = pid.flatMap { frontWindow(pid: $0) }
+    let screen = targetDisplay(window: front?.frame)
+    guard let pid, let front, let id = front.id, id != kCGNullWindowID,
+        let mode = CGDisplayCopyDisplayMode(screen.id)
+    else { return (screen, nil) }
+    return (screen, VisionCache.Window(
+        pid: pid, id: id, frame: front.frame, display: screen,
+        pixelWidth: mode.pixelWidth, pixelHeight: mode.pixelHeight
+    ))
+}
+
+func visionSource(args: ActArgs, timings: inout Timings, route: Route) throws -> VisionSource? {
     let captureStarted = DispatchTime.now()
+    defer { timings.captureMs = elapsedMsPublic(captureStarted) }
     if let image = args.image {
         let display = try imagePixelSize(image)
-        timings.captureMs = elapsedMsPublic(captureStarted)
         return VisionSource(path: image, display: display, origin: (0, 0), captureDir: nil)
     }
-    let screen = targetDisplay(
-        pid: NSWorkspace.shared.frontmostApplication?.processIdentifier
-    )
-    let (path, dir) = try captureJPEG(maxWidth: VISION_MAX_WIDTH, display: screen)
-    timings.captureMs = elapsedMsPublic(captureStarted)
+    return try liveVisionSource(route: route, readDisplay: visionDisplay) { screen in
+        try captureJPEG(maxWidth: VISION_MAX_WIDTH, display: screen)
+    }
+}
+
+/// Read-only questions can use a display without a front window. A click
+/// needs the same identified window on both sides of the capture.
+func liveVisionSource(
+    route: Route, readDisplay: () -> (screen: DisplayGeometry, window: VisionCache.Window?),
+    capture: (DisplayGeometry) throws -> (path: URL, dir: URL)
+) throws -> VisionSource? {
+    let (screen, window) = readDisplay()
+    guard route != .click || window != nil else { return nil }
+    let display = try displayPoints(screen)
+    let (path, dir) = try capture(screen)
+    if let window, !window.isCurrent({ readDisplay().window }) {
+        try? FileManager.default.removeItem(at: dir)
+        return nil
+    }
     return VisionSource(
-        path: path, display: try displayPoints(screen),
-        origin: (screen.x, screen.y), captureDir: dir, screen: screen
+        path: path, display: display, origin: (screen.x, screen.y), captureDir: dir,
+        screen: screen, window: window
     )
 }
 
@@ -910,35 +967,52 @@ let PICKED_TEXT = "picked: "
 /// A line that does not say it word for word is the model's to pick.
 func writtenTarget(
     _ phrase: String, source: VisionSource, timings: inout Timings,
-    model: any Model, task: String, threshold: Double
+    model: any Model, args: ActArgs, key: VisionCache.Key?, readText: (URL) -> [ScreenLine],
+    captureText: (DisplayGeometry, CGRect) -> ScreenTextFrame? = screenTextFrame,
+    onVerificationFailure: () -> Void
 ) throws -> GroundPoint? {
     let started = DispatchTime.now()
     defer { timings.readTextMs = elapsedMsPublic(started) }
     var area: CGRect?
-    if source.captureDir != nil {
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
-            let window = frontWindowFrame(pid: pid)
-        else { return nil }
+    if let window = source.window?.frame {
         area = CGRect(
             x: (window.minX - source.origin.0) / source.display.0, y: (window.minY - source.origin.1) / source.display.1,
             width: window.width / source.display.0, height: window.height / source.display.1
         )
     }
-    var lines: [ScreenLine]?
-    if let screen = source.screen, let area { lines = readScreenText(on: screen, area: area) }
-    let read = lines ?? readScreenText(source.path)
+    var frameKey: VisionCache.Key?
+    let read: [ScreenLine]
+    if let screen = source.screen, let area, let frame = captureText(screen, area) {
+        let candidate = key?.withOCRFrame(frame.image, in: frame.area)
+        if let hit = args.visionCache?.ground(candidate, model: model) { return hit }
+        if let lines = frame.read() {
+            read = lines
+            frameKey = candidate
+        } else {
+            // A timeout may fall back to the JPEG. It cannot populate the crop cache.
+            read = readText(source.path)
+        }
+    } else {
+        read = readText(source.path)
+    }
+    let task = args.task
     // The whole name first: the phrase of "click My Fonts" is only "fonts".
     var line = Language.clickTarget(task).flatMap { lineSaying($0, in: read, area: area) }
         ?? lineSaying(phrase, in: read, area: area)
     let exact = line != nil
     if line == nil {
-        line = try pickedLine(task, in: read, area: area, model: model, threshold: threshold)
+        line = try pickedLine(
+            task, in: read, area: area, model: model, threshold: args.threshold,
+            onVerificationFailure: onVerificationFailure
+        )
     }
     guard let line else { return nil }
-    return GroundPoint(
+    let point = GroundPoint(
         y: Int64((line.frame.midY * 1000).rounded()), x: Int64((line.frame.midX * 1000).rounded()),
         raw: (exact ? "text: " : PICKED_TEXT) + line.text
     )
+    args.visionCache?.storeGround(frameKey, point, model: model)
+    return point
 }
 
 /// Parse one line of model output back into a key combo: "press cmd+t",
@@ -1801,7 +1875,9 @@ private func decideStages(
         )
     }
     let activeModel = model!
+    let readyStarted = DispatchTime.now()
     timings.loadMs = try activeModel.ensureReady()
+    timings.readyWaitMs = elapsedMsPublic(readyStarted)
     // Base tree prefill is deferred until `.click` or `elementFallback` so
     // non-click routes never pay a wasted prefill.
 
@@ -1911,21 +1987,25 @@ func routeTurn(
     _ route: Route, _ model: any Model, args: ActArgs, elements: [Element],
     modelElements: [ModelElement], phrase: String, summary: String, note: String?,
     timings: inout Timings, frontApp: FrontAppInfo?, totalStarted: DispatchTime,
-    skipElementDecide: Bool = false
+    skipElementDecide: Bool = false,
+    capture: (ActArgs, inout Timings, Route) throws -> VisionSource? = visionSource,
+    currentWindow: () -> VisionCache.Window? = { visionDisplay().window },
+    readText: (URL) -> [ScreenLine] = { readScreenText($0) }
 ) throws -> Decision {
     var note = note
-    func ask(_ question: String) -> Decision {
+    func ask(_ question: String, requiresAnswer: Bool = false) -> Decision {
         var result = baseDecision(
             task: args.task, stage: .model, element: nil, click: nil, p: nil,
             timings: timings, note: note
         )
         result.route = route.rawValue
-        result.actions = [.ask(question: question)]
+        result.askForClarification(question, requiresAnswer: requiresAnswer)
         return finish(result, totalStarted: totalStarted, frontApp: frontApp)
     }
 
     switch route {
     case .click:
+        var verificationFailed = false
         let primaryDecision: ModelDecision?
         if skipElementDecide {
             primaryDecision = nil
@@ -1933,7 +2013,10 @@ func routeTurn(
             primaryDecision = try decideElement(model, args: args, elements: modelElements, timings: &timings)
         }
         if primaryDecision == nil || primaryDecision?.index == nil || (primaryDecision?.p ?? 0) < args.threshold,
-            let found = try overflowPick(model, args: args, note: &note, timings: &timings) {
+            let found = try overflowPick(
+                model, args: args, note: &note, timings: &timings,
+                onVerificationFailure: { verificationFailed = true }
+            ) {
             let (x, y) = found.element.center
             var result = baseDecision(
                 task: args.task, stage: .model, element: found.element,
@@ -1943,6 +2026,8 @@ func routeTurn(
             result.actions = [.click(element: found.element, x: x, y: y)]
             return finish(result, totalStarted: totalStarted, frontApp: frontApp)
         }
+        // A later verified batch can win. A guessed point cannot replace a failed check.
+        if verificationFailed { return ask("Which element did you mean?", requiresAnswer: true) }
         if let decision = primaryDecision {
             if let index = decision.index, decision.p >= args.threshold, index < elements.count {
                 let element = elements[index]
@@ -1976,21 +2061,25 @@ func routeTurn(
             }
         }
         if looksAtScreen(args, route: .click), !args.noVision {
-            let source = try visionSource(args: args, timings: &timings)
-            let groundKey = try VisionCache.key(imagePath: source.path, target: phrase)
+            let retry = "I couldn't confirm the front window. Try again?"
+            guard let source = try capture(args, &timings, .click) else { return ask(retry, requiresAnswer: true) }
+            defer { source.removeCapture() }
+            guard args.image != nil || source.window != nil else { return ask(retry, requiresAnswer: true) }
+            let cache = args.visionCache
+            let groundKey = try cache?.key(for: source, args: args, target: phrase, model: model)
+            let foundPoint = try source.writtenOrCached(cache, key: groundKey, model: model) {
+                try writtenTarget(
+                    phrase, source: source, timings: &timings,
+                    model: model, args: args, key: groundKey, readText: readText,
+                    onVerificationFailure: { verificationFailed = true }
+                )
+            }
+            if verificationFailed { return ask("Which element did you mean?", requiresAnswer: true) }
             let point: GroundPoint
-            if let cached = args.visionCache?.ground(groundKey) {
-                // The screen region is unchanged: reuse the grounding.
-                point = cached
-            } else if let written = try writtenTarget(
-                phrase, source: source, timings: &timings,
-                model: model, task: args.task, threshold: args.threshold
-            ) {
-                point = written
-                args.visionCache?.storeGround(groundKey, point)
+            if let foundPoint {
+                point = foundPoint
             } else if !namesVisibleTarget(args.task) {
                 // Only its text was worth a look: a guessed point is not.
-                if let dir = source.captureDir { try? FileManager.default.removeItem(at: dir) }
                 return ask("Which element did you mean?")
             } else {
                 let groundStarted = DispatchTime.now()
@@ -2000,14 +2089,16 @@ func routeTurn(
                     // A ground the model refuses to answer is a miss, not a failure.
                     let failure = "vision stage: ground failed (\(error))"
                     note = note.map { "\($0); \(failure)" } ?? failure
-                    if let dir = source.captureDir { try? FileManager.default.removeItem(at: dir) }
                     return finish(
                         baseDecision(task: args.task, stage: .none, element: nil, click: nil, p: nil, timings: timings, note: note),
                         totalStarted: totalStarted
                     )
                 }
                 timings.groundMs = elapsedMsPublic(groundStarted)
-                args.visionCache?.storeGround(groundKey, point)
+                cache?.storeGround(groundKey, point, model: model)
+            }
+            guard args.image != nil || source.window?.isCurrent(currentWindow) == true else {
+                return ask(retry, requiresAnswer: true)
             }
             let local = gridToPoints(y: point.y, x: point.x, width: source.display.0, height: source.display.1)
             let clickX = source.origin.0 + local.x
@@ -2020,11 +2111,10 @@ func routeTurn(
             let picked = point.raw.hasPrefix(PICKED_TEXT) ? String(point.raw.dropFirst(PICKED_TEXT.count)) : nil
             result.vision = VisionInfo(
                 image: source.path, target: phrase, y: point.y, x: point.x, raw: point.raw,
-                displayWidth: source.display.0, displayHeight: source.display.1
+                displayWidth: source.display.0, displayHeight: source.display.1, window: source.window
             )
             result.route = route.rawValue
             result.actions = [.clickPoint(x: clickX, y: clickY, target: picked ?? phrase)]
-            if let dir = source.captureDir { try? FileManager.default.removeItem(at: dir) }
             var found = finish(result, totalStarted: totalStarted, frontApp: frontApp)
             if picked != nil { found.needsConfirmation = true }
             return found
@@ -2212,6 +2302,7 @@ func routeTurn(
                 note: note, timings: &timings, frontApp: frontApp, totalStarted: totalStarted
             )
             if case .click? = found.actions.first { return found }
+            if found.requiresAnswer { return found }
             return ask("Which app did you mean?")
         }
         var names = openNameTokens(rest)
@@ -2284,19 +2375,22 @@ func routeTurn(
             blind.visionSkipped = true
             return blind
         }
-        let source = try visionSource(args: args, timings: &timings)
-        let answerKey = try VisionCache.key(imagePath: source.path, target: args.task)
+        guard let source = try capture(args, &timings, .answer) else {
+            return ask("The window changed. Try again?", requiresAnswer: true)
+        }
+        defer { source.removeCapture() }
+        let cache = args.visionCache
+        let answerKey = try cache?.key(for: source, args: args, target: phrase, model: model)
         let answer: AnswerResult
-        if let cached = args.visionCache?.answer(answerKey) {
+        if let cached = cache?.answer(answerKey, model: model) {
             // The screen region is unchanged: reuse the answer.
             answer = cached
         } else {
             answer = try model.answer(image: source.path, question: args.task, progress: args.answerProgress)
             timings.answerMs = answer.totalMs
             timings.firstTextMs = elapsedMsPublic(totalStarted) - answer.totalMs + answer.firstTokenMs
-            args.visionCache?.storeAnswer(answerKey, answer)
+            cache?.storeAnswer(answerKey, answer, model: model)
         }
-        if let dir = source.captureDir { try? FileManager.default.removeItem(at: dir) }
         var result = baseDecision(
             task: args.task, stage: .model, element: nil, click: nil, p: nil,
             timings: timings, note: note

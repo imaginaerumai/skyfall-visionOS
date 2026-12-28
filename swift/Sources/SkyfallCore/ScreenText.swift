@@ -69,16 +69,24 @@ public func readScreenText(_ path: URL, limitMs: Int = 400) -> [ScreenLine] {
     } ?? []
 }
 
-/// Every line in one part of a display, `area` from 0 to 1, with frames on the
-/// whole of it. The model's picture of a large display is too small to read;
-/// this part is taken again in full size. nil when it cannot be.
-func readScreenText(on display: DisplayGeometry, area: CGRect, limitMs: Int = 600) -> [ScreenLine]? {
+/// Capture first so an identical crop can skip text recognition. The image
+/// and its reader live only for this request.
+struct ScreenTextFrame {
+    let image: CGImage
+    let area: CGRect
+    let read: () -> [ScreenLine]?
+}
+
+/// Take a full-size crop. The area and recognized lines use display coordinates from 0 to 1.
+func screenTextFrame(on display: DisplayGeometry, area: CGRect) -> ScreenTextFrame? {
     let part = area.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
     guard !part.isEmpty, let image = screenImage(display, maxWidth: SCREEN_TEXT_MAX_WIDTH, area: CGRect(
         x: part.minX * display.width, y: part.minY * display.height,
         width: part.width * display.width, height: part.height * display.height
     )) else { return nil }
-    return textReader.run(limitMs: limitMs) { recognizeLines(image).map { placed($0, in: part) } }
+    return ScreenTextFrame(image: image, area: part) {
+        textReader.run(limitMs: 600) { recognizeLines(image).map { placed($0, in: part) } }
+    }
 }
 
 /// A line read from one part of an image, where it is on the whole of it.
@@ -157,9 +165,11 @@ public func lineSaying(_ phrase: String, in lines: [ScreenLine], area: CGRect? =
 
 /// The line the model picks for `task` out of the text on the screen, as it
 /// picks a control out of the tree; nil when it finds none it is sure of, or
-/// when the same words are on the screen twice.
+/// when the same words are on the screen twice. Report a failed verifier
+/// separately so a caller can rule out a guessed image click.
 func pickedLine(
-    _ task: String, in lines: [ScreenLine], area: CGRect? = nil, model: any Model, threshold: Double
+    _ task: String, in lines: [ScreenLine], area: CGRect? = nil, model: any Model, threshold: Double,
+    onVerificationFailure: () -> Void = {}
 ) throws -> ScreenLine? {
     var taskWords = Set(words(task))
     if let target = Language.clickTarget(task) { taskWords.formUnion(words(target)) }
@@ -178,8 +188,11 @@ func pickedLine(
     guard let index = decision.index, index < ranked.count, decision.p >= threshold else { return nil }
     let picked = ranked[index]
     // The second look large screens get too: the best of a bad list is no target.
-    guard let verified = try? model.verify(label: picked.text, role: "AXButton", task: task), verified.pYes >= 0.5
-    else { return nil }
+    guard let verified = try? model.verify(label: picked.text, role: "AXButton", task: task) else {
+        onVerificationFailure()
+        return nil
+    }
+    guard verified.pYes >= 0.5 else { return nil }
     return inside.filter { words($0.text) == words(picked.text) }.count == 1 ? picked : nil
 }
 
