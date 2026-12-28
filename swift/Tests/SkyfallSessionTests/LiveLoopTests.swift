@@ -116,6 +116,30 @@ import Testing
         #expect(!harness.poster.events.contains("mouseDown 140,110"))
     }
 
+    @Test("Open-route delegation preserves a disputed target while allowing another first step", arguments: [false, true])
+    func delegatedDispute(anotherTarget: Bool) async throws {
+        let (harness, model) = try harness(elements: [
+            control("Zebra", "AXRow", y: 100), control("Other", "AXRow", y: 140),
+        ])
+        model.picker = nil
+        model.routeDecision = RouteDecision(route: .open, p: 0.95)
+        model.decideQueue = [ModelDecision(index: 0, p: 0.97)]
+        model.shuffledQueue = [ModelDecision(index: nil, p: 0.97)]
+        model.decideResult = ModelDecision(index: anotherTarget ? 1 : 0, p: 0.97)
+        model.shuffledResult = model.decideResult
+        harness.driver.screenFollowUpProvider = { _, _ in .complete }
+
+        _ = try await run(harness, "tap the odd widget")
+
+        if anotherTarget {
+            #expect(harness.poster.events.first { $0.hasPrefix("mouseDown") } == "mouseDown 140,150")
+        } else {
+            #expect(isYesNoQuestion(harness.collector.all.lastProposedAction()?.question ?? ""))
+            #expect(!harness.postedAnything())
+        }
+        #expect(!harness.poster.events.contains("mouseDown 140,110"))
+    }
+
 
     private func askedAboutNewNote() async throws -> LiveHarness {
         let (harness, model) = try harness(payload: "hello")

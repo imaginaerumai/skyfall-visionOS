@@ -172,6 +172,20 @@ private final class LabelModel: Model, @unchecked Sendable {
         #expect(!decision.isDisputed)
     }
 
+    @Test("Delegated routes cannot let the planner click the same disputed control", arguments: [Route.click, .open, .decline])
+    func delegatedDisputedPick(_ route: Route) throws {
+        let model = LabelModel("Zebra")
+        model.routed = route
+        model.agrees = false
+        let decision = try click("tap the odd widget", [item("Zebra")], model)
+        let element = try #require(decision.element)
+        guard case .ask? = decision.actions.first else { Issue.record("disputed pick was not kept"); return }
+        #expect(decision.requiresAnswer)
+        #expect(decision.isDisputed)
+        #expect(decision.disputes(Decision(actions: [.click(element: element, x: 30, y: 20)])))
+        #expect(!decision.disputes(Decision(actions: [.click(element: item("Other"), x: 30, y: 20)])))
+    }
+
     private func laterStep(
         _ part: String, _ target: Element, done: [String] = ["click Budget"], agrees: Bool = true
     ) throws -> (clicked: String?, model: LabelModel) {
