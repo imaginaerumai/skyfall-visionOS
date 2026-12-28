@@ -68,7 +68,7 @@ The focused voice suite passed all ten tests with the downloaded runtime selecte
 It covered repeated Parakeet starts and stops, transcript meaning, silence, noise, and Apple SpeechAnalyzer replay.
 This replay does not test the physical microphone.
 
-The full serial Swift run reported 1,211 tests: 1,197 passed and 14 optional tests skipped.
+The final full serial Swift run reported 1,213 tests: 1,199 passed and 14 optional tests skipped.
 Real-model and live-input opt-ins were disabled for that run.
 
 ```sh
@@ -88,7 +88,7 @@ SKYFALL_DISPATCH_LIB_DIR="$PWD/build/runtime/lib" \
 
 They cover streamed text, an accessibility-element decision, and screenshot grounding.
 The real-model run's sampled peak process-tree memory was 3,418 MB.
-Local logs are `build/validation/integrated-tests.log` and `build/validation/real-model-tests.log`.
+Local logs are `build/validation/integrated-tests-final.log` and `build/validation/real-model-tests.log`.
 
 ## Preliminary repeatability check
 
@@ -101,6 +101,8 @@ The initial grounding gap did not reproduce in the reverse-order diagnostic.
 Its cause is unverified.
 These observations do not establish a general speed improvement.
 Use the fixed-suite report described in [Compare the fork](BENCHMARKING.md) and repeat it in the opposite order before making performance claims.
+
+The [recorded M5 Max comparison](../bench/results/fork-m5max-2026-12-28.md) retains the lower automatic completion score caused by preserving a disputed-target question.
 
 ## Measurement limits
 
